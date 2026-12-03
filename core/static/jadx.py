@@ -15,9 +15,12 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
 
 # 同目录下的构建工具链模块：仓库根入 sys.path，便于既被 `core.static.jadx`（服务端）
@@ -30,35 +33,67 @@ ERRORS_RE = re.compile(r"finished with errors, count: (?P<count>\d+)")
 
 
 def command(jar, java: str, apk: Path, out: Path, *, threads: int = 4,
-            no_res: bool = True) -> list[str]:
-    """拼 jadx 命令行。`--no-res` 只看代码；资源解析对静态分析没有增量，却明显更慢。"""
-    args = [java, "-cp", str(jar), "jadx.cli.JadxCLI", "--threads-count", str(threads)]
+            no_res: bool = True, simple: bool = False) -> list[str]:
+    """拼 jadx 命令行。`--no-res` 只看代码；大商业包关闭高内存内联并配置 6g 堆防 OOM。"""
+    xmx = os.environ.get("VSCAN_JADX_XMX", "3g").strip()
+    args = [java]
+    if xmx:
+        args.append(f"-Xmx{xmx}")
+    args += ["-cp", str(jar), "jadx.cli.JadxCLI", "--threads-count", str(threads),
+             "--log-level", "error", "--no-debug-info", "--comments-level", "none"]
+    if simple:
+        args += ["--decompilation-mode", "simple"]
+    elif apk.is_file() and apk.stat().st_size >= 80 * 1024 * 1024:
+        args += ["--no-inline-anonymous", "--no-inline-methods", "--no-inline-kotlin-lambda"]
     if no_res:
         args.append("--no-res")
     return args + ["-d", str(out), str(apk)]
 
 
 def run(jar, java: str, apk: Path, out: Path, *, threads: int = 4,
-        on_progress=None, is_cancelled=None, timeout_s: float = 1800) -> dict:
+        on_progress=None, is_cancelled=None, timeout_s: float = 1800, simple: bool = False) -> dict:
     """跑一次全量反编译，流式汇报进度。
 
     返回 `{"returncode", "errors", "classes_written", "cancelled", "log_tail"}`。
     **返回码非 0 不直接当失败**：jadx 在"部分类失败"时也可能给非 0，
     真正的判据是产物有没有生成 + `errors` 计数，两者都要报出来。
     """
+    deadline = time.monotonic() + timeout_s
     out.mkdir(parents=True, exist_ok=True)
-    proc = subprocess.Popen(command(jar, java, apk, out, threads=threads),
+    proc = subprocess.Popen(command(jar, java, apk, out, threads=threads, simple=simple),
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                             encoding="utf-8", errors="replace")
     seen = 0
     errors = 0
+    error_nodes: list[str] = []
     tail: list[str] = []
-    cancelled = False
+    cancelled = timed_out = False
+    finished = threading.Event()
+
+    def watchdog():
+        nonlocal cancelled, timed_out
+        while proc.poll() is None:
+            remaining = deadline - time.monotonic()
+            cancelled = bool(is_cancelled and is_cancelled())
+            timed_out = remaining <= 0 and not cancelled
+            if cancelled or timed_out:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                return
+            if finished.wait(min(0.1, remaining)):
+                return
+
+    watcher = threading.Thread(target=watchdog, name="jadx-watchdog", daemon=True)
+    watcher.start()
     try:
         for line in proc.stdout:
             line = line.rstrip("\r\n")
             if line.strip():
                 tail = (tail + [line])[-40:]      # 只留尾巴：完整日志可能有几万行
+            if "ERROR -   " in line and len(error_nodes) < 100:
+                error_nodes.append(line.split("ERROR -   ", 1)[1].strip())
             progress = PROGRESS_RE.search(line)
             if progress:
                 seen = int(progress.group("done"))
@@ -67,21 +102,23 @@ def run(jar, java: str, apk: Path, out: Path, *, threads: int = 4,
             found = ERRORS_RE.search(line)
             if found:
                 errors = int(found.group("count"))
-            if is_cancelled and is_cancelled():
-                cancelled = True
-                proc.terminate()
-                break
+        code = proc.wait()
     finally:
-        proc.stdout.close()
-        try:
-            code = proc.wait(timeout=timeout_s)
-        except subprocess.TimeoutExpired:
+        finished.set()
+        if proc.poll() is None:
             proc.kill()
-            code = -9
+            proc.wait()
+        proc.stdout.close()
+        watcher.join()
     sources = out / "sources"
-    written = len(winpath.extended_rglob(sources, "*.java")) if sources.is_dir() else 0
-    return {"returncode": code, "errors": errors, "classes_written": written,
-            "cancelled": cancelled, "log_tail": tail}
+    written = sum(1 for _ in sources.rglob("*.java")) if sources.is_dir() else 0
+    remaining = deadline - time.monotonic()
+    if (written == 0 and remaining > 0 and not cancelled and not timed_out and not simple
+            and any("OutOfMemoryError" in line for line in tail)):
+        return run(jar, java, apk, out, threads=max(1, threads // 2),
+                   on_progress=on_progress, is_cancelled=is_cancelled, timeout_s=remaining, simple=True)
+    return {"returncode": code, "errors": errors, "error_nodes": error_nodes,
+            "classes_written": written, "cancelled": cancelled, "timed_out": timed_out, "log_tail": tail}
 
 
 def source_tree(root: Path) -> list[dict]:
@@ -94,11 +131,9 @@ def source_tree(root: Path) -> list[dict]:
     if not sources.is_dir():
         return []
     entries = []
-    for path in sorted(winpath.extended_rglob(sources, "*.java")):
-        # 遍历与 stat 都走 winpath：深包名的类文件绝对路径会超过 Windows 的 260，
-        # 且这里有**两个**不同的症状（详见 winpath 模块头与 extended_rglob 的说明）：
-        # 目录自身超限时 `Path.rglob` 会静默吞掉整棵子树（少列且不报错），
-        # 文件自身超限时列得到但 `stat` 抛 WinError 3。
+    for path in sorted(sources.rglob("*.java")):
+        # stat 走 winpath：深包名的类文件绝对路径会超过 Windows 的 260，
+        # 直接 stat 会抛 WinError 3（详见 winpath 模块头）。rglob 本身不受影响。
         entries.append({"path": path.relative_to(sources).as_posix(),
                         "size": winpath.size(path)})
     return entries
@@ -106,6 +141,23 @@ def source_tree(root: Path) -> list[dict]:
 
 def index_json(root: Path) -> Path:
     return root / "phase7-tree.json"
+
+
+def load_tree(root: Path, *, limit: int = 8000) -> list[dict]:
+    """优先读取已缓存的 phase7-tree.json（毫秒级），否则增量扫描 sources/ 下已有 .java。"""
+    cached = index_json(root)
+    if cached.is_file():
+        return json.loads(cached.read_text(encoding="utf-8"))
+    sources = root / "sources"
+    if not sources.is_dir():
+        return []
+    entries = []
+    for path in sources.rglob("*.java"):
+        entries.append({"path": path.relative_to(sources).as_posix(), "size": winpath.size(path)})
+        if len(entries) >= limit:
+            break
+    entries.sort(key=lambda item: item["path"])
+    return entries
 
 
 def write_tree(root: Path) -> list[dict]:

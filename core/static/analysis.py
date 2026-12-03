@@ -22,41 +22,27 @@ def _save(path: Path, payload) -> None:
     path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
-# summary["decompile"] 只放前端要的这几个字段（decompile.json 里还有 log_tail 等无关项）。
-_DECOMPILE_FIELDS = ("returncode", "errors", "classes_written", "cancelled", "files", "gap")
-
-
-def existing_decompile(out: Path) -> dict | None:
-    """缓存命中（不重跑反编译）时，从磁盘上的 decompile.json 回填反编译结论。
-
-    首次分析时 `decompile()` 已把 `decompile.json` 写到 `out/`，缓存命中只重跑
-    静态规则、**不再重跑 jadx**；此时 summary.decompile 若不回填而清成 None，
-    前端 AI 报告会把它读成「反编译 0 个类」，与源码树（几万个文件）自相矛盾
-    （2026-10-15 契约审计 P1）。读不到（半成品 / 老缓存没这个文件）就如实返回 None。
-    """
-    path = out / "decompile.json"
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
-    return {key: data[key] for key in _DECOMPILE_FIELDS if key in data}
+def decode_dexfacts(raw: dict) -> dict:
+    """还原事实集合，保留结构化缺口与逐 DEX 统计。"""
+    facts = dexfacts.new_facts()
+    for key in facts.keys() - {"_per_dex"}:
+        facts[key] = set(raw.get(key, []))
+    facts["_per_dex"] = raw.get("per_dex_lines", {})
+    facts["gaps"] = raw.get("gaps", [])
+    return facts
 
 
 def scan_static(apk: Path, rules_db: Path, android_version: str, out: Path,
-                facts_cache: Path | None = None) -> dict:
+                facts_cache: Path | None = None, *, on_dex=None) -> dict:
     """静态事实 + 规则匹配。**秒级**，不依赖 jadx。"""
     aapt2 = toolchain.android_build_tool("aapt2")
     meta = apkmeta.collect(aapt2, apk)
     cache = facts_cache or (out / "dexfacts.json")
     if cache.exists():
-        raw = json.loads(cache.read_text(encoding="utf-8"))
-        facts = {key: set(value) if isinstance(value, list) else value
-                 for key, value in raw.items() if key not in ("counts", "per_dex_lines")}
-        facts["_per_dex"] = raw.get("per_dex_lines", {})
-        facts["gaps"] = raw.get("gaps", [])
+        facts = decode_dexfacts(json.loads(cache.read_text(encoding="utf-8")))
     else:
         with tempfile.TemporaryDirectory() as tmp:
-            facts = dexfacts.scan(apk, toolchain.android_build_tool("dexdump"), Path(tmp))
+            facts = dexfacts.scan(apk, toolchain.android_build_tool("dexdump"), Path(tmp), on_dex=on_dex)
         _save(cache, dexfacts.as_json(facts))
 
     loaded = static_rules.load_rules(rules_db, android_version)
@@ -82,10 +68,15 @@ def decompile(apk: Path, out: Path, job=None, *, threads: int = 4) -> dict:
     tree = jadx.write_tree(out)
     result["files"] = len(tree)
     # **部分失败要跟着结果走**，前端必须显式展示：反编译出错的类不等于"不存在"
-    result["gap"] = ({"kind": "partial_decompile", "errors": result["errors"],
-                      "detail": f"jadx 报了 {result['errors']} 个类反编译失败；"
-                                "这些类在源码树里可能缺失或不全。"}
-                     if result["errors"] else None)
+    detail = None
+    if result.get("timed_out"):
+        detail = "JADX 反编译超时，进程已终止；源码可能缺失或不全。"
+    elif result["errors"]:
+        detail = f"jadx 报了 {result['errors']} 个类反编译失败；这些类在源码树里可能缺失或不全。"
+    elif result["returncode"] and not result["cancelled"]:
+        detail = f"JADX 非零退出（退出码 {result['returncode']}），未报告错误数；源码可能缺失或不全。"
+    result["gap"] = ({"kind": "partial_decompile", "errors": result["errors"], "detail": detail}
+                     if detail else None)
     _save(out / "decompile.json", result)
     return result
 
@@ -107,11 +98,11 @@ def analyze(apk: Path, digest: str, rules_db: Path, android_version: str, out: P
                "caveat": static.get("caveat")}
     if decompile_source:
         dec = decompile(apk, out, job, threads=threads)
-        summary["decompile"] = {k: dec[k] for k in _DECOMPILE_FIELDS}
+        summary["decompile"] = {k: dec[k] for k in
+                                ("returncode", "errors", "classes_written", "cancelled",
+                                 "files", "gap")}
     else:
-        # 缓存命中：不重跑 jadx，但必须从磁盘回填反编译结论，
-        # 否则 summary.json 会把「反编译产物还在」覆盖成 null（契约审计 P1）。
-        summary["decompile"] = existing_decompile(out)
+        summary["decompile"] = None
     _save(out / "summary.json", summary)
     return summary
 

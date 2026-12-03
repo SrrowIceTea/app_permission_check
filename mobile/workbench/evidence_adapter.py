@@ -3,10 +3,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 
 from mobile.ai import validate
 from mobile.workbench.store import read_json, write_json
-from mobile.workbench import local_policy
+
+
+STEP_SCREENSHOT = re.compile(r"^step_\d{2}\.png$")
 
 
 def _object(value, label: str) -> dict:
@@ -25,13 +28,6 @@ def check_bundle(bundle) -> dict:
     bundle = _object(bundle, "bundle")
     if str(bundle.get("bundle_version")) != "1":
         raise ValueError("只支持 bundle_version=1 的现有证据包")
-    if "runtime" in bundle:
-        runtime = _object(bundle["runtime"], "runtime")
-        for key in ("device_profile", "capabilities"):
-            if key in runtime:
-                _object(runtime[key], "runtime." + key)
-        if "capture_checks" in runtime:
-            _rows(runtime["capture_checks"], "runtime.capture_checks")
     app = _object(bundle.get("app"), "app")
     if not isinstance(app.get("package"), str) or not app["package"].strip():
         raise ValueError("app.package 缺失")
@@ -46,14 +42,6 @@ def check_bundle(bundle) -> dict:
                 raise ValueError(f"{section}.{key} 的 evidence_id 缺失")
             if evidence_id in ids:
                 raise ValueError(f"重复 evidence_id：{evidence_id}")
-            ids.add(evidence_id)
-    supplemental = [("static.findings", (bundle.get("static") or {}).get("findings", [])),
-                    ("traffic.network_observations", (bundle["traffic"].get("network_observations") or {}).get("observations", []))]
-    for label, values in supplemental:
-        for row in _rows(values, label):
-            evidence_id = row.get("evidence_id")
-            if not isinstance(evidence_id, str) or not evidence_id or evidence_id in ids:
-                raise ValueError(f"{label} missing/duplicate evidence_id: {evidence_id}")
             ids.add(evidence_id)
     for reg in _rows(bundle["rules"].get("regulations", []), "rules.regulations"):
         if not reg.get("doc") or reg.get("clause") is None:
@@ -114,7 +102,7 @@ def check_ai(raw, bundle: dict) -> dict:
 
 def import_bundle(store, payload: dict) -> dict:
     payload = _object(payload, "请求")
-    bundle = check_bundle(payload.get("bundle", payload))
+    bundle = {**check_bundle(payload.get("bundle", payload)), "source": "imported"}
     ai = check_ai(payload.get("ai") if "bundle" in payload else None, bundle)
     app = bundle["app"]
     counts = {"reads": len(bundle["dynamic"]["reads"]),
@@ -150,14 +138,42 @@ def import_bundle(store, payload: dict) -> dict:
     return {"task_id": task["id"], "task": task}
 
 
-def result(store, task: dict) -> dict:
+def result(store, task: dict, *, rules_db=None, version: str = "36") -> dict:
+    from mobile.workbench import risk_model
+
     directory = store.task_dir(task["id"])
     bundle = read_json(directory / "bundle.json")
-    captured = bundle is not None
-    bundle = bundle or local_policy.envelope(store, task)
-    return {"available": captured, "origin": ("device_capture" if task.get("capture", {}).get("state") == "done" else "imported_bundle") if captured else "local_policy_snapshot" if bundle else None,
-            "bundle": bundle, "counts_observed": task["counts"],
+    imported = task.get("origin") == "imported_bundle"
+    if imported and isinstance(bundle, dict):
+        bundle["source"] = "imported"  # 兼容已经落盘的旧导入包
+    ai_review = read_json(directory / "ai-review.json")
+    sess_dir = directory / "dynamic-session"
+    artifacts = [
+        n for n in ("launch.png", "explore.png", "notice.png",
+                    "capture.pcap", "flows.jsonl", "privacy.jsonl", "consent.jsonl",
+                    "exploration.jsonl", "appops.txt", "sslkeylog.log")
+        if (sess_dir / n).is_file() and (sess_dir / n).stat().st_size > 0
+    ]
+    artifacts.extend(
+        path.name for path in sorted(sess_dir.glob("step_*.png"))
+        if STEP_SCREENSHOT.fullmatch(path.name) and path.is_file() and path.stat().st_size > 0
+    )
+    risk_assessment = (bundle or {}).get("risk_assessment")
+    if risk_assessment is None:
+        cache = store.cache_dir(task)
+        static_data = read_json(cache / "workbench-static.json", {}) if cache else {}
+        if bundle is not None or static_data.get("available"):
+            risk_assessment = risk_model.assess_task(
+                static_data, bundle, rules_db=rules_db, android_version=version
+            )
+    origin = ("live_android" if not imported and bundle and bundle.get("source") == "live_android"
+              else ("imported_bundle" if bundle else None))
+    return {"available": bundle is not None, "origin": origin,
+            "bundle": bundle, "risk_assessment": risk_assessment,
+            "counts_observed": task["counts"],
             "ai": read_json(directory / "ai-import.json", {"state": "not_run", "stages": {},
                                                             "validation": {}}),
+            "ai_review": ai_review,
+            "artifacts": artifacts,
             "gaps": task.get("gaps", []),
-            "reason": None if captured else "当前任务暂无可用动态证据；采集失败/取消的原始产物保留在本轮 attempt"}
+            "reason": None if bundle else "动态采集将随 APK 上传自动执行，请确认模拟器在线"}

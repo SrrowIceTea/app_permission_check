@@ -1,10 +1,7 @@
 #!/usr/bin/env python3
 """移动端本地审计工作台。仅用于授权测试；不 Root、不装 CA、不自动联网调用 AI。
 
-运行：python mobile/workbench/server.py [--port 8772] [--sdk SDK目录] [--jadx jadx目录]
-
-默认 8772：`mobile/pipeline/server.py`（一键审计）占 8771，两个默认值不得重合，
-否则同时启动时后起的一方 bind 失败。
+运行：python mobile/workbench/server.py --port 8770 [--sdk SDK目录] [--jadx jadx目录]
 """
 from __future__ import annotations
 
@@ -17,9 +14,8 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_PORT = 8772  # 8771 留给 mobile/pipeline，两套入口必须能同时起
 sys.path.insert(0, str(ROOT))
-from mobile.workbench import routes  # noqa: E402
+from mobile.workbench import emulator_ctl, routes  # noqa: E402
 from mobile.workbench.runtime import Runtime  # noqa: E402
 
 
@@ -39,13 +35,16 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def file(self, path: Path | None, mime: str) -> None:
+    def file(self, path: Path | None, mime: str, *, download_name: str | None = None) -> None:
         if path is None or not path.is_file():
             return self.json({"error": "文件不存在", "code": "file_not_found"}, 404)
         self.send_response(200)
         self.send_header("Content-Type", mime)
         self.send_header("Content-Length", str(path.stat().st_size))
         self.send_header("X-Content-Type-Options", "nosniff")
+        if download_name:
+            safe_name = download_name.replace('"', "").replace("\r", "").replace("\n", "")
+            self.send_header("Content-Disposition", f'attachment; filename="{safe_name}"')
         self.end_headers()
         with path.open("rb") as handle:
             while block := handle.read(1 << 20):
@@ -99,12 +98,15 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):  # noqa: N802
         self._dispatch(routes.get)
 
+    def do_DELETE(self):  # noqa: N802
+        self._dispatch(routes.delete)
+
     def do_POST(self):  # noqa: N802
         self._dispatch(routes.post)
 
 
-def create_server(runtime: Runtime, port: int = DEFAULT_PORT,
-                  frontend: Path = ROOT / "mobile/workbench/frontend") -> ThreadingHTTPServer:
+def create_server(runtime: Runtime, port: int = 8770,
+                  frontend: Path = ROOT / "frontend") -> ThreadingHTTPServer:
     server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
     server.runtime = runtime
     server.frontend = frontend
@@ -113,7 +115,7 @@ def create_server(runtime: Runtime, port: int = DEFAULT_PORT,
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--port", type=int, default=DEFAULT_PORT)
+    parser.add_argument("--port", type=int, default=8770)
     parser.add_argument("--storage", type=Path, default=ROOT / "output" / "mobile-workbench")
     parser.add_argument("--rules", type=Path, default=ROOT / "mobile" / "rules" / "rules_mobile.db")
     parser.add_argument("--version", default="36")
@@ -121,26 +123,30 @@ def main() -> int:
     parser.add_argument("--sdk", type=Path, help="覆盖 ANDROID_SDK_ROOT")
     parser.add_argument("--jadx", type=Path, help="覆盖 VSCAN_JADX")
     parser.add_argument("--java-home", type=Path, help="覆盖 JAVA_HOME")
-    parser.add_argument("--audit-config", type=Path, help="本机可信 AI 配置；只在显式授权 audit 时联网")
-    parser.add_argument("--audit-selftest", type=Path, help="同模式/设备的真实夹具正控 verification.json")
+    parser.add_argument("--avd", default="VScanner_Root_API30", help="自动启动的 AVD 名称")
+    parser.add_argument("--emu-port", type=int, default=5580, help="模拟器端口（默认 5580）")
+    parser.add_argument("--no-emulator", action="store_true", help="不自动启动模拟器；未指定 VSCAN_ADB_SERIAL 时跳过自动动态采集")
     args = parser.parse_args()
     for value, key in ((args.sdk, "ANDROID_SDK_ROOT"), (args.jadx, "VSCAN_JADX"),
                        (args.java_home, "JAVA_HOME")):
         if value:
             os.environ[key] = str(value.resolve())
-    runtime = Runtime(args.storage, args.rules, args.version, args.threads,
-                      audit_config=args.audit_config, audit_selftest=args.audit_selftest)
+    emu = None if args.no_emulator else emulator_ctl.EmulatorLifecycle(args.avd, args.emu_port)
+    if emu:
+        emu.start_async()
+    runtime = Runtime(args.storage, args.rules, args.version, args.threads, emulator=emu)
     server = create_server(runtime, args.port)
     print(f"移动审计工作台：http://127.0.0.1:{server.server_port}/app.html", flush=True)
-    print("设备默认未探测；capture 为固定夹具，audit 为显式授权上传 APK 的完整检测。", flush=True)
-    print("audit 配置" + ("已指定；授权后调用真实模型。" if args.audit_config else "未指定；完整审计不可用。"), flush=True)
+    print("已启用：静态扫描 | 自动后台反编译 | 仅对指定 AVD 或授权序列号进行动态采集 | 在线 AI 研判 | 自动 PDF 报告。", flush=True)
+    print("按 Ctrl+C 停止服务并自动关闭本次启动的模拟器。", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
-        runtime.close()
         server.server_close()
+        if emu:
+            emu.stop()
     return 0
 
 

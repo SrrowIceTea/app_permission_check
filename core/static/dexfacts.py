@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import re
 import subprocess
+import tempfile
 import zipfile
 from pathlib import Path
 
@@ -108,7 +109,7 @@ def new_facts() -> dict:
             "strings": set(), "method_refs": set(), "field_refs": set(), "_per_dex": {}}
 
 
-def scan(apk: Path, dexdump: str, workdir: Path) -> dict:
+def scan(apk: Path, dexdump: str, workdir: Path, *, on_dex=None) -> dict:
     """扫一个 APK 的全部 dex，返回事实集合 + **缺口**。
 
     单个 dex 解析失败**不中断**：把失败记进 `gaps` 继续扫下一个。
@@ -117,19 +118,25 @@ def scan(apk: Path, dexdump: str, workdir: Path) -> dict:
     """
     facts = new_facts()
     gaps: list[dict] = []
-    for dex in extract_dex(apk, workdir):
-        proc = subprocess.Popen([dexdump, "-d", str(dex)], stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, encoding="utf-8", errors="replace")
-        try:
-            parse_dump(proc.stdout, facts, dex.name)
-        finally:
-            proc.stdout.close()
-            stderr = proc.stderr.read()
-            proc.stderr.close()
-            code = proc.wait()
+    if on_dex: on_dex(0, 0, "提取 DEX")
+    units = extract_dex(apk, workdir)
+    for i, dex in enumerate(units):
+        if on_dex: on_dex(i, len(units), dex.name)
+        # Avoid stdout/stderr pipe deadlock with verbose platform tools.
+        with tempfile.TemporaryFile() as errors:
+            with subprocess.Popen([dexdump, "-d", str(dex)], stdout=subprocess.PIPE,
+                                  stderr=errors, encoding="utf-8", errors="replace") as proc:
+                try:
+                    parse_dump(proc.stdout, facts, dex.name)
+                finally:
+                    proc.stdout.close()
+                code = proc.wait()
+            errors.seek(0)
+            stderr = errors.read(512).decode("utf-8", "replace")
         if code != 0:
             gaps.append({"kind": "dex_dump_failed", "dex": dex.name,
                          "returncode": code, "detail": (stderr or "")[:200]})
+    if on_dex: on_dex(len(units), len(units), "汇总规则")
     facts["gaps"] = gaps
     return facts
 

@@ -14,22 +14,32 @@ from __future__ import annotations
 
 import os
 import shutil
-import sys
 from pathlib import Path
 
-# 同目录/同内核模块：仓库根入 sys.path，兼容 `core.static.toolchain` 与顶层 `import toolchain`。
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from core import sdk_paths  # noqa: E402
-
-# 本机实测位置（2026-09-28）现在只存在于 core/sdk_paths.py 的历史候选表里——
-# 硬编码路径全仓曾有 19 处，改一处漏一处（§8.2 B-4）。这里只做**引用**。
-JADX_CANDIDATES = sdk_paths.LEGACY_JADX_CANDIDATES
-SDK_CANDIDATES = sdk_paths.LEGACY_SDK_CANDIDATES
+# 本机实测位置（2026-09-28）。只是候选之一，不是唯一来源。
+JADX_CANDIDATES = (
+    r"D:/Anroid/Jadx/jadx-gui-1.5.3-with-jre-win",
+    r"D:/Anroid/Jadx",
+)
+SDK_CANDIDATES = (
+    Path.home() / "AppData/Local/Android/Sdk",
+    Path.home() / "Android/Sdk",
+    Path.home() / "Library/Android/sdk",
+    Path.home() / "Android/sdk",
+)
 
 
 def _sdk_root() -> Path | None:
-    """SDK 根：统一走 core/sdk_paths（多了 VSCAN_SDK 与 PATH 探测两级）。"""
-    return sdk_paths.sdk_root()
+    for env in ("VSCAN_SDK", "ANDROID_SDK_ROOT", "ANDROID_HOME"):
+        value = os.environ.get(env)
+        if value and Path(value).is_dir():
+            return Path(value)
+    adb = shutil.which("adb") or shutil.which("adb.exe")
+    if adb:
+        root = Path(adb).resolve().parent.parent
+        if (root / "build-tools").is_dir():
+            return root
+    return next((Path(p) for p in SDK_CANDIDATES if Path(p).is_dir()), None)
 
 
 def _newest_in(pattern: str, root_glob: str) -> str | None:
@@ -69,11 +79,12 @@ def android_build_tool(name: str) -> str:
     sdk = _sdk_root()
     tried: list[str] = []
     if sdk:
-        pattern = f"*/{name}.exe"
-        tried.append(str(sdk / "build-tools" / pattern))
-        found = _newest_in(pattern, str(sdk / "build-tools"))
-        if found:
-            return found
+        for suffix in ((".exe", "") if os.name == "nt" else ("", ".exe")):
+            pattern = f"*/{name}{suffix}"
+            tried.append(str(sdk / "build-tools" / pattern))
+            found = _newest_in(pattern, str(sdk / "build-tools"))
+            if found:
+                return found
     which = _probe((name + ".exe", name))
     if which:
         return which
@@ -88,9 +99,15 @@ def java() -> str:
 
     优先用 jadx 自带 JRE：它一定与那个 jadx 版本兼容，而系统 JDK 可能过新或过旧。
     """
-    bundled = jadx_home() / "jre" / "bin" / "java.exe"
-    if bundled.exists():
-        return str(bundled)
+    try:
+        home = jadx_home()
+    except MissingTool:
+        home = None
+    if home:
+        for exe in ("java.exe", "java"):
+            bundled = home / "jre" / "bin" / exe
+            if bundled.is_file():
+                return str(bundled)
     jdk_home = os.environ.get("JAVA_HOME")
     if jdk_home:
         for name in ("java.exe", "java"):
@@ -115,17 +132,22 @@ def jadx_home() -> Path:
             if list(candidate.glob("lib/jadx-*-all.jar")):
                 return candidate
         tried.append(f"VSCAN_JADX={override}（其下没找到 lib/jadx-*-all.jar）")
-    for base in JADX_CANDIDATES:
+    roots = []
+    if launcher := _probe(("jadx", "jadx.bat", "jadx.cmd")):
+        roots.append(Path(launcher).resolve().parent.parent)
+    if local := os.environ.get("LOCALAPPDATA"):
+        roots.append(Path(local) / "Programs" / "VScanner")
+    for base in (*roots, *JADX_CANDIDATES):
         root = Path(base)
         if not root.is_dir():
-            tried.append(base)
+            tried.append(str(base))
             continue
         if list(root.glob("lib/jadx-*-all.jar")):
             return root
         for child in sorted(root.glob("jadx-*")):
             if list(child.glob("lib/jadx-*-all.jar")):
                 return child
-        tried.append(base)
+        tried.append(str(base))
     raise MissingTool(
         f"找不到 jadx；试过：{'; '.join(tried)}。"
         "装一个 jadx 发行版，或设 VSCAN_JADX 指向它的目录。")

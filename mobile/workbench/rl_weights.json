@@ -1,0 +1,45 @@
+{
+  "enabled": true,
+  "algorithm": "reward_guided_coordinate_search",
+  "alpha_base": 1.0,
+  "alpha_calibrated": 1.0,
+  "factors": [
+    {
+      "key": "sensitivity",
+      "label": "数据敏感度",
+      "base": 1.0,
+      "calibrated": 1.3
+    },
+    {
+      "key": "path",
+      "label": "危害路径",
+      "base": 1.0,
+      "calibrated": 1.2
+    },
+    {
+      "key": "evidence",
+      "label": "证据强度",
+      "base": 1.0,
+      "calibrated": 1.2
+    },
+    {
+      "key": "necessity",
+      "label": "非必要性",
+      "base": 1.0,
+      "calibrated": 1.2
+    },
+    {
+      "key": "value_bonus",
+      "label": "实值加成",
+      "base": 1.0,
+      "calibrated": 1.2
+    }
+  ],
+  "metrics": {
+    "samples": 34,
+    "reward_before": -1.0,
+    "reward_after": 21.5,
+    "f1_before": 0.125,
+    "f1_after": 0.8
+  }
+}

@@ -13,7 +13,6 @@ maxminddb==3.2.0
 cryptography==48.0.0
 # SARIF official-schema validation used by mobile/report regression tests.
 jsonschema==4.26.0
-
 # ── pip freeze 快照（2026-10-14 实测，取自本机 Python 3.13）─────────────────
 # 只列本文件声明项及其直接伴生包，完整的 freeze 随环境变化太大不适合入库。
 #   cryptography==48.0.0      frida==17.18.0        frida-tools==14.10.4
@@ -28,3 +27,4 @@ jsonschema==4.26.0
 #     python -c "import reportlab, PIL, mitmproxy, cryptography, frida, pypdf"
 # 另注：maxminddb 本文件声明了，但现有回归/检查**没有任何一处 import 它**——
 # 属于"声明了但没被验证"，换机时最容易漏（本机 Python 3.13 就没装）。
+Pillow>=11,<13

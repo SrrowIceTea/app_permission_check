@@ -4,9 +4,7 @@ from __future__ import annotations
 import copy
 import json
 import re
-import sys
 import threading
-import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -15,8 +13,6 @@ ROOT = Path(__file__).resolve().parents[2]
 TASK_ID = re.compile(r"^[0-9a-f]{12}$")
 CACHE_KEY = re.compile(r"^[0-9a-f]{24}--[0-9a-f]{64}$")
 STAGES = ("static", "decompile", "dynamic", "ai", "report")
-REPLACE_ATTEMPTS = 10 if sys.platform == "win32" else 1
-REPLACE_DELAY = 0.02
 
 
 def now() -> str:
@@ -26,23 +22,8 @@ def now() -> str:
 def read_json(path: Path, default=None):
     try:
         return json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError, RecursionError):
         return default
-
-
-def _atomic_replace(temporary: Path, path: Path) -> None:
-    """Windows 上 os.replace 会被短暂占用；有界重试，耗尽后原文件不变。"""
-    for attempt in range(REPLACE_ATTEMPTS):
-        try:
-            temporary.replace(path)
-            return
-        except PermissionError as error:
-            if attempt + 1 >= REPLACE_ATTEMPTS:
-                raise PermissionError(
-                    error.errno,
-                    f"无法原子写入 {path}：文件被占用，原文件保持不变，临时文件 {temporary} 未替换。",
-                    str(path)) from error
-            time.sleep(REPLACE_DELAY * (attempt + 1))
 
 
 def write_json(path: Path, value) -> None:
@@ -50,12 +31,9 @@ def write_json(path: Path, value) -> None:
     temporary = path.with_name(path.name + "." + uuid.uuid4().hex + ".tmp")
     try:
         temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding="utf-8")
-        _atomic_replace(temporary, path)
+        temporary.replace(path)
     finally:
-        try:
-            temporary.unlink(missing_ok=True)
-        except OSError:
-            pass
+        temporary.unlink(missing_ok=True)
 
 
 class Store:
@@ -80,7 +58,7 @@ class Store:
         with self.lock:
             values = [read_json(p) for p in self.tasks.glob("*/task.json")]
             return sorted((v for v in values if isinstance(v, dict)),
-                          key=lambda v: v.get("created_at", ""), reverse=True)
+                          key=lambda v: str(v.get("created_at") or ""), reverse=True)
 
     def create(self, *, mode: str, origin: str, name: str, apk: dict, rules: dict) -> dict:
         with self.lock:
@@ -102,11 +80,6 @@ class Store:
             task = self.get(task_id)
             if task is None:
                 raise KeyError("没有这个任务")
-            if values.get("job_id") and values["job_id"] != task.get("job_id"):
-                previous = list(task.get("job_ids", []))
-                if task.get("job_id") and task["job_id"] not in previous:
-                    previous.append(task["job_id"])
-                values["job_ids"] = previous + [values["job_id"]]
             task.update(values)
             task["updated_at"] = now()
             write_json(self.task_dir(task_id) / "task.json", task)
@@ -124,4 +97,4 @@ class Store:
         return self.cache / key if isinstance(key, str) and CACHE_KEY.fullmatch(key) else None
 
     def for_job(self, job_id: str) -> dict | None:
-        return next((task for task in self.list() if task.get("job_id") == job_id or job_id in task.get("job_ids", [])), None)
+        return next((task for task in self.list() if task.get("job_id") == job_id), None)

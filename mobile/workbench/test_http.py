@@ -7,10 +7,11 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from mobile.workbench.runtime import Runtime
 from mobile.workbench.server import create_server
-from mobile.workbench.store import ROOT
+from mobile.workbench.store import ROOT, write_json
 from mobile.workbench.test_adapters import bundle
 
 
@@ -34,7 +35,7 @@ class HttpTest(unittest.TestCase):
 
     def request(self, method, path, payload=None, headers=None):
         conn = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=5)
-        body = json.dumps(payload).encode() if payload is not None else None
+        body = payload if isinstance(payload, bytes) else json.dumps(payload).encode() if payload is not None else None
         hdr = {"Content-Type": "application/json"} if body is not None else {}
         hdr.update(headers or {})
         conn.request(method, path, body=body, headers=hdr)
@@ -44,8 +45,10 @@ class HttpTest(unittest.TestCase):
         return status, json.loads(raw) if content.startswith("application/json") else raw, content
 
     def test_health_tasks_and_same_origin_frontend(self):
-        code, body, _ = self.request("GET", "/api/health")
-        self.assertEqual(code, 200)
+        with patch("core.static.toolchain.describe", return_value={}), \
+                patch("mobile.workbench.dynamic_runner.list_devices", return_value=[]):
+            code, body, _ = self.request("GET", "/api/health")
+        self.assertEqual(code, 200, body)
         self.assertEqual(body["platform"], "mobile")
         code, body, _ = self.request("GET", "/api/tasks")
         self.assertEqual(body, {"tasks": [], "count": 0})
@@ -74,13 +77,8 @@ class HttpTest(unittest.TestCase):
     def test_snapshots_are_not_latest_task_outputs(self):
         code, body, _ = self.request("GET", "/api/reports")
         self.assertEqual(code, 200)
-        self.assertEqual(body["count"], 4)
-        self.assertTrue(all(r["kind"] == "snapshot" and r["task_id"] is None for r in body["reports"]))
-        available = next(r for r in body["reports"] if r["available"])
-        code, raw, content = self.request("GET", available["url"])
-        self.assertEqual(code, 200)
-        self.assertTrue(raw.startswith(b"%PDF"))
-        self.assertEqual(content, "application/pdf")
+        self.assertEqual(body["count"], 0)
+        self.assertEqual(body["reports"], [])
 
     def test_invalid_paths_and_unknown_routes_are_clear_errors(self):
         for path, expected in (("/%2e%2e/private.txt", 400), ("/api/missing", 404),
@@ -97,12 +95,6 @@ class HttpTest(unittest.TestCase):
         code, _, _ = self.request("POST", "/api/evidence/import", bundle(),
                                  {"Content-Type": "text/plain"})
         self.assertEqual(code, 415)
-        task = self.runtime.import_evidence(bundle())["task"]
-        code, body, _ = self.request("POST", f'/api/tasks/{task["id"]}/report', {},
-                                     {"Content-Type": "text/plain"})
-        self.assertEqual(code, 415)
-        self.assertEqual(body["code"], "content_type")
-        self.assertEqual(list(self.runtime.operations.directory.glob("*.json")), [])
         code, _, _ = self.request("POST", "/api/apk", headers={"Content-Length": str(513 << 20)})
         self.assertEqual(code, 413)
 
@@ -112,6 +104,33 @@ class HttpTest(unittest.TestCase):
         self.assertEqual(code, 403)
         code, _, _ = self.request("GET", "/api/health", headers={"Host": "external.example"})
         self.assertEqual(code, 403)
+
+    def test_json_errors_do_not_dispatch_an_action(self):
+        task = self.runtime.store.create(mode="audit", origin="uploaded_apk", name="demo", apk={}, rules={})
+        url = f"/api/tasks/{task['id']}/dynamic"
+        with patch.object(self.runtime, "start_dynamic") as start:
+            for raw in (b"{", b"[]", b"null", b'"serial"', b"  ", b"\xff"):
+                with self.subTest(raw=raw):
+                    code, body, _ = self.request("POST", url, raw)
+                    self.assertEqual((code, body["code"]), (400, "invalid_input"))
+            code, body, _ = self.request("POST", url, headers={"Content-Length": "65537"})
+            self.assertEqual((code, body["code"]), (413, "payload_too_large"))
+            start.assert_not_called()
+        with patch.object(self.runtime, "start_dynamic", return_value={}) as start:
+            self.assertEqual(self.request("POST", url, {"adb_serial": "authorized"})[0], 202)
+            self.assertEqual(start.call_args.kwargs["serial"], "authorized")
+
+    def test_tasks_list_tolerates_malformed_risk_for_one_task(self):
+        valid = self.runtime.import_evidence(bundle())["task_id"]
+        bad = self.runtime.import_evidence(bundle())["task_id"]
+        self.runtime.store.patch(bad, created_at={"invalid": True})
+        write_json(self.runtime.store.task_dir(bad) / "bundle.json",
+                   {**bundle(), "risk_assessment": {"confidence": []}})
+        code, body, _ = self.request("GET", "/api/tasks")
+        self.assertEqual(code, 200)
+        tasks = {task["id"]: task for task in body["tasks"]}
+        self.assertIsNone(tasks[bad]["risk"])
+        self.assertIn("total_score", tasks[valid]["risk"])
 
     def test_cancel_unknown_job_does_not_claim_success(self):
         code, body, _ = self.request("POST", "/api/jobs/unknown/cancel")

@@ -3,20 +3,34 @@ from __future__ import annotations
 
 import json
 import mimetypes
+import shutil
 import tempfile
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from core.static import jadx, jobs
-from mobile.workbench import benchmarks, evidence_adapter, health, reports, static_adapter
+from mobile.workbench import dynamic_runner, evidence_adapter, health, reports, static_adapter
 
 MAX_JSON_BYTES = 16 * 1024 * 1024
 
 
 def public_task(task: dict, runtime=None) -> dict:
-    if runtime:
-        task = runtime.describe_task(task)
-    return {key: value for key, value in task.items() if key != "cache_key"}
+    out = {key: value for key, value in task.items() if key != "cache_key"}
+    if runtime is not None and not out.get("risk"):
+        try:
+            if task.get("stages", {}).get("dynamic", {}).get("state") == "done":
+                ev = evidence_adapter.result(runtime.store, task, rules_db=runtime.rules, version=runtime.version)
+                if r := ev.get("risk_assessment"):
+                    out["risk"] = {
+                        "total_score": r["total_score"],
+                        "risk_band": r["risk_band"],
+                        "risk_band_zh": r["risk_band_zh"],
+                        "confidence_level": r["confidence"]["level"],
+                        "confidence_zh": r["confidence"]["level_zh"],
+                    }
+        except (AttributeError, KeyError, TypeError, ValueError, OSError):
+            out["risk"] = None
+    return out
 
 
 def _task(handler, task_id: str):
@@ -31,23 +45,14 @@ def get(handler) -> None:
     parsed = urlsplit(handler.path)
     path, query = unquote(parsed.path), parse_qs(parsed.query)
     if path == "/api/health":
-        return handler.json(health.describe(runtime.rules, runtime.version))
-    if path == "/api/devices":
-        return handler.json(runtime.devices())
+        return handler.json(health.describe(runtime.rules, runtime.version, emulator=runtime.emulator))
     if path == "/api/tasks":
         tasks = [public_task(task, runtime) for task in runtime.store.list()]
         return handler.json({"tasks": tasks, "count": len(tasks)})
     if path == "/api/reports":
         values = reports.catalog(runtime.store)
         return handler.json({"reports": values, "count": len(values)})
-    if path == "/api/benchmarks":
-        return handler.json(benchmarks.catalog())
     parts = path.strip("/").split("/")
-    if len(parts) == 5 and parts[:2] == ["api", "benchmarks"] and parts[4] == "evidence":
-        value = benchmarks.evidence(parts[2], parts[3])
-        return handler.json(value if value is not None else {
-            "error": "没有这个样本的证据", "code": "benchmark_evidence_not_found"},
-            200 if value is not None else 404)
     if len(parts) == 3 and parts[:2] == ["api", "jobs"]:
         job = runtime.job(parts[2])
         return handler.json(job or {"error": "没有这个任务", "code": "job_not_found"},
@@ -56,21 +61,43 @@ def get(handler) -> None:
         report = reports.path_for(runtime.store, parts[2])
         return handler.file(report, "application/pdf") if report else handler.json(
             {"error": "没有这个报告", "code": "report_not_found"}, 404)
+    if len(parts) == 5 and parts[:2] == ["api", "tasks"] and parts[3] == "artifact":
+        task = _task(handler, parts[2])
+        if task is None:
+            return
+        name = parts[4]
+        allowed_art = {"launch.png", "explore.png", "notice.png", "capture.pcap", "appops.txt",
+                       "privacy.jsonl", "consent.jsonl", "flows.jsonl", "exploration.jsonl", "sslkeylog.log"}
+        if name not in allowed_art and not evidence_adapter.STEP_SCREENSHOT.fullmatch(name):
+            return handler.json({"error": "没有该采集附件", "code": "not_found"}, 404)
+        fpath = runtime.store.task_dir(task["id"]) / "dynamic-session" / name
+        is_img = name.endswith(".png")
+        mime = ("image/png" if is_img else
+                "application/vnd.tcpdump.pcap" if name.endswith(".pcap") else
+                "application/x-ndjson; charset=utf-8" if name.endswith(".jsonl") else
+                "text/plain; charset=utf-8")
+        return handler.file(fpath, mime, download_name=None if is_img else name)
+    if path == "/api/devices":
+        devices = dynamic_runner.list_devices()
+        return handler.json({"devices": devices, "count": len(devices)})
     if len(parts) in (3, 4) and parts[:2] == ["api", "tasks"]:
         task = _task(handler, parts[2])
         if task is None:
             return
         if len(parts) == 3:
-            return handler.json(public_task(task, runtime))
+            return handler.json(public_task(task))
         action = parts[3]
         if action == "static":
             return handler.json(static_adapter.result(runtime.store, task))
         if action == "evidence":
-            return handler.json(evidence_adapter.result(runtime.store, task))
+            return handler.json(evidence_adapter.result(
+                runtime.store, task, rules_db=runtime.rules, version=runtime.version
+            ))
         cache = runtime.store.cache_dir(task)
         if action == "tree":
-            files = jadx.source_tree(cache) if cache else []
-            return handler.json({"available": bool(files), "files": files,
+            files = jadx.load_tree(cache) if cache else []
+            dec_state = (task.get("stages") or {}).get("decompile", {}).get("state", "not_requested")
+            return handler.json({"available": bool(files), "files": files, "decompile_state": dec_state,
                                  "reason": None if files else "此任务没有可查看的反编译源码"})
         if action == "source":
             if cache is None:
@@ -112,17 +139,47 @@ def length(handler, maximum: int) -> int | None:
     return size
 
 
+def delete(handler) -> None:
+    parts = unquote(urlsplit(handler.path).path).strip("/").split("/")
+    if len(parts) != 3 or parts[:2] != ["api", "tasks"]:
+        return handler.json({"error": "接口不存在", "code": "not_found"}, 404)
+    store = handler.server.runtime.store
+    with store.lock:
+        task = _task(handler, parts[2])
+        if task is None:
+            return
+        job = handler.server.runtime.registry.get(task.get("job_id"))
+        if task["state"] in ("queued", "running") or (job and job.state in ("queued", "running")):
+            return handler.json({"error": "任务正在运行，请等待结束或取消后再删除", "code": "conflict"}, 409)
+        directory = store.task_dir(task["id"])
+        if directory.resolve().parent != store.tasks.resolve():
+            raise ValueError("无效的任务目录")
+        shutil.rmtree(directory)
+    return handler.json({"deleted": task["id"]})
 
-def reject_content_type(handler, size: int, message: str):
-    # Windows may reset a connection closed with unread POST bytes, hiding its 415.
-    # size has passed length(); never drain an oversized or unbounded upload.
-    if 0 < size <= MAX_JSON_BYTES:
-        try:
-            handler.connection.settimeout(2)
-            handler.rfile.read(size)
-        except OSError:
-            pass
-    return handler.json({"error": message, "code": "content_type"}, 415)
+
+def _read_json_object(handler, size: int) -> dict | None:
+    raw = handler.rfile.read(size)
+    try:
+        if len(raw) != size:
+            raise ValueError("上传不完整")
+        value = json.loads(raw.decode("utf-8-sig"))
+        if not isinstance(value, dict):
+            raise ValueError("请求体必须是 JSON 对象")
+    except (ValueError, RecursionError) as exc:
+        handler.json({"error": f"请求体不是有效 JSON 对象：{exc}", "code": "invalid_input"}, 400)
+        return None
+    return value
+
+
+def _read_optional_json(handler) -> dict | None:
+    if handler.headers.get("Content-Length") is None:
+        return {}
+    size = length(handler, 65536)
+    if size is None:
+        return None
+    return _read_json_object(handler, size) if size else {}
+
 
 def post(handler) -> None:
     runtime = handler.server.runtime
@@ -130,22 +187,41 @@ def post(handler) -> None:
     path, query = unquote(parsed.path), parse_qs(parsed.query)
     parts = path.strip("/").split("/")
     if len(parts) == 4 and parts[:2] == ["api", "jobs"] and parts[3] == "cancel":
-        accepted = runtime.cancel(parts[2])
-        return handler.json({"cancelled": accepted, "cancellation_requested": accepted,
-                             "note": "请求已接收不等于停止；当前命令结束后停止后续动作并清理，请轮询终止状态"})
-    if len(parts) == 4 and parts[:2] == ["api", "tasks"] and parts[3] in ("capture", "report", "audit"):
-        if _task(handler, parts[2]) is None:
+        return handler.json({"cancelled": runtime.cancel(parts[2]),
+                             "note": "运行中任务在当前步骤可停止时取消"})
+    if len(parts) == 4 and parts[:2] == ["api", "tasks"] and parts[3] in ("decompile", "dynamic", "ai", "report", "full-audit"):
+        task = _task(handler, parts[2])
+        if task is None:
             return
-        payload = read_payload(handler)
-        if payload is None:
+        action = parts[3]
+        body = _read_optional_json(handler)
+        if body is None:
             return
-        return handler.json(runtime.operate(parts[2], parts[3], payload), 202)
+        if action == "decompile":
+            return handler.json(runtime.start_decompile(task["id"]), 202)
+        if action == "dynamic":
+            dur = int(body.get("duration_s") or 35)
+            return handler.json(runtime.start_dynamic(
+                task["id"], serial=body.get("adb_serial", body.get("serial")),
+                duration_s=max(10, min(dur, 120)),
+                explore_engine=body.get("explore_engine")), 202)
+        if action == "ai":
+            return handler.json(runtime.start_ai(task["id"]), 202)
+        if action == "report":
+            return handler.json(runtime.start_report(task["id"]), 202)
+        dur = int(body.get("duration_s") or 35)
+        return handler.json(runtime.start_full_audit(
+            task["id"], serial=body.get("adb_serial", body.get("serial")),
+            duration_s=max(10, min(dur, 120)),
+            explore_engine=body.get("explore_engine")), 202)
     if path == "/api/apk":
         size = length(handler, jobs.MAX_APK_BYTES)
         if size is None:
             return
         name = (query.get("name") or ["uploaded.apk"])[0].replace("\\", "/").rsplit("/", 1)[-1]
         name = "".join(c for c in name if ord(c) >= 32)[:200] or "uploaded.apk"
+        decompile_now = (query.get("decompile") or ["0"])[0] in ("1", "true", "yes")
+        auto_run = (query.get("auto") or ["1"])[0] not in ("0", "false", "no")
         handler.connection.settimeout(60)
         with tempfile.TemporaryDirectory(prefix="upload-", dir=runtime.store.root) as temporary:
             target = Path(temporary) / "uploaded.apk"
@@ -157,39 +233,20 @@ def post(handler) -> None:
                         raise ValueError("上传不完整")
                     handle.write(block)
                     remaining -= len(block)
-            return handler.json(runtime.upload(target, name), 202)
+            return handler.json(runtime.upload(target, name, decompile_source=decompile_now, auto_pipeline=auto_run), 202)
     if path == "/api/evidence/import":
         size = length(handler, MAX_JSON_BYTES)
         if size is None:
             return
         content = handler.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
         if content != "application/json":
-            return reject_content_type(handler, size, "证据导入需要 application/json")
-        raw = handler.rfile.read(size)
-        if len(raw) != size:
-            raise ValueError("证据上传不完整")
-        try:
-            payload = json.loads(raw.decode("utf-8-sig"))
-        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
-            raise ValueError("证据文件不是有效 UTF-8 JSON") from exc
+            if size > 0:
+                handler.rfile.read(size)
+            return handler.json({"error": "证据导入需要 application/json", "code": "content_type"}, 415)
+        payload = _read_json_object(handler, size)
+        if payload is None:
+            return
         value = runtime.import_evidence(payload)
-        value["task"] = public_task(value["task"], runtime)
+        value["task"] = public_task(value["task"])
         return handler.json(value, 201)
     return handler.json({"error": "没有这个接口", "code": "not_found"}, 404)
-
-
-def read_payload(handler):
-    size = length(handler, MAX_JSON_BYTES)
-    if size is None:
-        return None
-    content = handler.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
-    if content != "application/json":
-        reject_content_type(handler, size, "操作需要 application/json")
-        return None
-    raw = handler.rfile.read(size)
-    if len(raw) != size:
-        raise ValueError("操作请求不完整")
-    try:
-        return json.loads(raw.decode("utf-8-sig"))
-    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
-        raise ValueError("操作请求不是有效 UTF-8 JSON") from exc

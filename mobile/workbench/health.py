@@ -41,7 +41,8 @@ def tool_selection(tools: dict) -> dict:
     return {name: tools.get(name) or None for name in ("aapt2", "dexdump", "jadx", "java")}
 
 
-def describe(rules: Path, version: str) -> dict:
+def describe(rules: Path, version: str, emulator=None) -> dict:
+    from mobile.workbench import dynamic_runner
     tools = toolchain.describe()
     info = rules_info(rules, version)
     missing = [name for name in ("aapt2", "dexdump") if not tools.get(name)]
@@ -49,16 +50,30 @@ def describe(rules: Path, version: str) -> dict:
         missing.append("mobile_rules")
     dec_missing = [name for name in ("jadx", "java") if not tools.get(name)]
     reportlab = installed("reportlab")
-    return {"status": "ok", "platform": "mobile", "service_version": "1",
+    devices = dynamic_runner.list_devices()
+    booting = bool(emulator and getattr(emulator, "booting", False))
+    try:
+        llm_cfg = dynamic_runner._load_llm_config()
+        ai_ready = True
+        ai_model = llm_cfg.get("model")
+    except Exception:  # noqa: BLE001
+        ai_ready = False
+        ai_model = None
+    dev_state = "ready" if (devices and not booting) else ("booting" if booting else "offline")
+    dev_reason = (f"已连接 {devices[0]['serial']}" if (devices and not booting) else
+                  f"正在启动模拟器 {emulator.serial}，上传任务将自动等待开机完成后进行动态分析" if booting else
+                  "未检测到在线 Android 设备或模拟器")
+    return {"status": "ok", "platform": "mobile", "service_version": "2",
             "observed_at": now(), "python": sys.executable, "tools": tools, "rules": info,
             "capabilities": {
                 "static": {"available": not missing, "missing": missing},
                 "decompile": {"available": not dec_missing, "missing": dec_missing},
+                "dynamic": {"available": bool(devices) and not booting, "booting": booting, "devices": devices},
+                "ai": {"available": ai_ready, "model": ai_model},
                 "evidence_import": {"available": True},
-                "reports": {"available": True, "kind": "snapshots_and_task_bound_generated"},
-                "device_capture": {"available": True, "explicit_authorization_required": True,
-                                   "scope": "fixed-self-owned-gadget-fixture", "requires_root": False},
-                "report_generation": {"available": reportlab, "dependency_available": reportlab,
-                                      "reason": "显式请求后基于当前任务证据生成；已有真实 AI 须重验后复用，不新增模型调用"}},
-            "device": {"state": "not_probed", "reason": "启动/健康检查不探测设备；仅显式操作时枚举或授权采集"},
-            "ai": {"state": "not_run", "reason": "启动与健康检查不调用模型；显式完整检测在服务配置模型及真实正控后联网运行三阶段 AI，导入产物仍重新校验"}}
+                "reports": {"available": True, "kind": "generated_and_snapshots"},
+                "report_generation": {"available": reportlab, "dependency_available": reportlab}},
+            "device": {"state": dev_state, "devices": devices, "reason": dev_reason},
+            "ai": {"state": "ready" if ai_ready else "unconfigured",
+                   "model": ai_model,
+                   "reason": f"在线模型已就绪（{ai_model}）" if ai_ready else "请配置 VSCAN_LLM_API_KEY / BASE_URL / MODEL"}}

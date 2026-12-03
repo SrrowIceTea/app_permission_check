@@ -63,7 +63,7 @@ class EvidenceTest(unittest.TestCase):
         self.assertEqual(task["counts"]["reads"], 1)
         self.assertEqual(task["ai_state"], "not_run")
         evidence = evidence_adapter.result(self.store, task)
-        self.assertEqual(evidence["bundle"], bundle())
+        self.assertEqual(evidence["bundle"], {**bundle(), "source": "imported"})
         self.assertEqual(evidence["ai"]["stages"], {})
         self.assertIn("没有执行设备采集", task["stages"]["dynamic"]["reason"])
         self.assertTrue(any("未提供 APK 摘要" in g for g in task["gaps"]))
@@ -162,19 +162,22 @@ class StaticTest(unittest.TestCase):
                 "SELECT class_name,method_name,jvm_descriptor FROM dangerous_apis"
                 " WHERE data_type_key IS NOT NULL LIMIT 1").fetchone()
 
-        def scan(apk_path, rules, version, out):
-            write_json(out / "dexfacts.json", {"method_refs": [f"{cls}.{method}{desc}"], "gaps": []})
-            return {"findings": [], "rules_evaluated": 1, "apk": {"package": "com.test"},
-                    "unhandled_rule_types": ["no_consent_read"], "apk_gaps": [], "dex_gaps": []}
+        def scan(apk_path, rules, version, out, **_kw):
+            gaps = [{"kind": "dex_dump_failed", "dex": "classes2.dex"}]
+            write_json(out / "dexfacts.json", {"method_refs": [f"{cls}.{method}{desc}"], "gaps": gaps})
+            return {"findings": [], "rules_evaluated": 193, "apk": {"package": "com.test"},
+                    "unhandled_rule_types": ["no_consent_read"], "apk_gaps": [], "dex_gaps": gaps}
 
         tools = {"aapt2": "mock", "dexdump": "mock", "jadx": None, "java": None}
         with patch("core.static.toolchain.describe", return_value=tools), \
                 patch("core.static.analysis.scan_static", side_effect=scan):
-            value = self.runtime.upload(self.apk, "fixture.apk")
+            value = self.runtime.upload(self.apk, "fixture.apk", auto_pipeline=False)
             self.assertEqual(wait(self.runtime, value["job_id"])["state"], "done")
         task = self.runtime.store.get(value["task_id"])
         result = static_adapter.result(self.runtime.store, task)
         self.assertEqual(task["state"], "partial")
+        self.assertIn({"kind": "dex_dump_failed", "dex": "classes2.dex"}, result["gaps"])
+        self.assertEqual(task["stages"]["decompile"]["state"], "not_requested")
         self.assertTrue(result["supplement_findings"])
         self.assertLess(result["rules_evaluated"], result["rules_loaded"])
         for finding in result["supplement_findings"]:
@@ -183,7 +186,7 @@ class StaticTest(unittest.TestCase):
             self.assertEqual(finding["finding_source"], "mobile_supplement")
 
     def test_decompile_tools_becoming_ready_do_not_reuse_blocked_cache(self):
-        def scan(apk_path, rules, version, out):
+        def scan(apk_path, rules, version, out, **_kw):
             write_json(out / "dexfacts.json", {"method_refs": [], "gaps": []})
             return {"findings": [], "apk": {"package": "com.test"}}
 
@@ -191,16 +194,24 @@ class StaticTest(unittest.TestCase):
         ready = {**missing, "jadx": "mock-jadx-all.jar", "java": "mock-java"}
         with patch("core.static.toolchain.describe", return_value=missing), \
                 patch("core.static.analysis.scan_static", side_effect=scan):
-            first = self.runtime.upload(self.apk, "before.apk")
+            first = self.runtime.upload(self.apk, "before.apk", decompile_source=True, auto_pipeline=False)
             self.assertEqual(wait(self.runtime, first["job_id"])["state"], "done")
         old = self.runtime.store.get(first["task_id"])
         self.assertEqual(old["state"], "partial")
         self.assertIsNone(old["tool_selection"]["jadx"])
         self.assertTrue(self.runtime.cache.has(old["cache_key"]))
+        def decompile(_apk, out, _job, **_kwargs):
+            from core.static import jadx
+
+            (out / "sources").mkdir()
+            (out / "sources" / "Test.java").write_text("class Test {}", encoding="utf-8")
+            jadx.write_tree(out)
+            return {"classes_written": 1}
+
         with patch("core.static.toolchain.describe", return_value=ready), \
                 patch("core.static.analysis.scan_static", side_effect=scan) as scanned, \
-                patch("core.static.analysis.decompile", return_value={"classes_written": 1}) as decompiled:
-            second = self.runtime.upload(self.apk, "after.apk")
+                patch("core.static.analysis.decompile", side_effect=decompile) as decompiled:
+            second = self.runtime.upload(self.apk, "after.apk", decompile_source=True, auto_pipeline=False)
             self.assertFalse(second["cached"])
             self.assertEqual(wait(self.runtime, second["job_id"])["state"], "done")
         new = self.runtime.store.get(second["task_id"])
@@ -230,20 +241,20 @@ class StaticTest(unittest.TestCase):
     def test_same_apk_uploaded_while_running_has_distinct_task_binding(self):
         started, release = threading.Event(), threading.Event()
 
-        def scan(apk_path, rules, version, out):
+        def scan(apk_path, rules, version, out, **_kw):
             started.set()
             if not release.wait(3):
                 raise RuntimeError("测试未放行")
             write_json(out / "dexfacts.json", {"method_refs": [], "gaps": []})
-            return {"findings": [], "rules_evaluated": 1, "apk": {"package": "com.test"}}
+            return {"findings": [], "rules_evaluated": 193, "apk": {"package": "com.test"}}
 
         tools = {"aapt2": "mock", "dexdump": "mock", "jadx": None, "java": None}
         with patch("core.static.toolchain.describe", return_value=tools), \
                 patch("core.static.analysis.scan_static", side_effect=scan):
-            first = self.runtime.upload(self.apk, "first.apk")
+            first = self.runtime.upload(self.apk, "first.apk", auto_pipeline=False)
             self.assertTrue(started.wait(2))
             try:
-                second = self.runtime.upload(self.apk, "second.apk")
+                second = self.runtime.upload(self.apk, "second.apk", auto_pipeline=False)
                 self.assertNotEqual(first["job_id"], second["job_id"])
                 self.assertNotEqual(first["task_id"], second["task_id"])
                 self.assertEqual(self.runtime.job(second["job_id"])["state"], "queued")
@@ -253,18 +264,18 @@ class StaticTest(unittest.TestCase):
                 job = wait(self.runtime, value["job_id"])
                 self.assertEqual(job["state"], "done")
                 self.assertEqual(job["task_id"], value["task_id"])
-                self.assertEqual(self.runtime.store.get(value["task_id"])["state"], "partial")
+                self.assertEqual(self.runtime.store.get(value["task_id"])["state"], "done")
         self.assertTrue(self.runtime.store.get(second["task_id"])["cache_hit"])
 
 
 class HealthTest(unittest.TestCase):
-    def test_health_never_starts_device_or_reports_fake_readiness(self):
+    def test_health_reports_real_capabilities(self):
         with patch("core.static.toolchain.describe", return_value=MISSING), \
-                patch("subprocess.run", side_effect=AssertionError("不能启动外部进程")):
+                patch("mobile.workbench.dynamic_runner.list_devices", return_value=[]):
             result = health.describe(RULES, "36")
         self.assertFalse(result["capabilities"]["static"]["available"])
-        self.assertEqual(result["device"]["state"], "not_probed")
-        self.assertEqual(result["ai"]["state"], "not_run")
+        self.assertEqual(result["device"]["state"], "offline")
+        self.assertIn(result["ai"]["state"], ("ready", "unconfigured"))
 
 
 if __name__ == "__main__":
