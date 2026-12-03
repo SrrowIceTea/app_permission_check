@@ -13,6 +13,22 @@ function safeHttpUrl(url){
  const trimmed=url.trim();
  return /^https?:\/\//i.test(trimmed)?trimmed:null;
 }
+function formatCheckNote(c){
+ const checks=safeList(c.checks);
+ if(checks.length){
+  const parts=checks.map(ch=>{
+   if(ch.check==='min_chars')return `正文共 ${Number(ch.actual||0).toLocaleString()} 字（要求 ≥ ${ch.expected} 字）`;
+   if(ch.check==='min_cjk_ratio')return `中文占比 ${(Number(ch.actual||0)*100).toFixed(1)}%（要求 ≥ ${(Number(ch.expected||0)*100).toFixed(0)}%）`;
+   if(ch.check==='regex')return ch.met&&ch.match?`命中「${String(ch.match).slice(0,40)}」`:'未匹配常规特征，建议结合原文复核';
+   return '';
+  }).filter(Boolean);
+  if(parts.length)return `${c.result==='proxy_met'?'已通过':'未命中'}：${parts.join('；')}`;
+ }
+ const req=String(c.requirement||'').replace(/\*\*/g,'').trim();
+ if(c.result==='deferred')return req?`${req}（由 AI 结合原文研判）`:'由 AI 结合原文语义研判';
+ if(c.result==='manual_required')return req?`${req}（结合界面截图复核）`:'涉及前端交互入口，结合界面截图复核';
+ return String(c.note||req||'').replace(/\*\*/g,'');
+}
 const LINT_BADGE = {
  proxy_met: ['done', '规则命中'],
  proxy_not_met: ['high', '未命中'],
@@ -63,7 +79,7 @@ export async function renderPolicy(){
    disclosed.length?h('div',{class:'panel-body'},h('div',{class:'domain-chips'},h('span',{class:'subtext'},'政策提及数据类型：'),disclosed.map(k=>h('span',{class:'domain-chip'},k)))):null,
    table(['条款','合规检查项','判定状态','说明'],checks,c=>{
     const [tone,lbl]=LINT_BADGE[c.result]||['neutral',c.result];
-    return h('tr',{},h('td',{class:'mono',style:'white-space:nowrap'},c.req_id),h('td',{},c.title),h('td',{},badge(tone,lbl)),h('td',{},String(c.note||c.requirement||'').replace(/\*\*/g,'')));
+    return h('tr',{},h('td',{class:'mono',style:'white-space:nowrap'},c.req_id),h('td',{},c.title),h('td',{},badge(tone,lbl)),h('td',{},formatCheckNote(c)));
    })
   );
   root.append(h('div',{class:'section-gap'},panel('政策合规条款检查',`共 ${checks.length} 条必备告知条款（基于 MOB 规则库）`,lintWrap)));

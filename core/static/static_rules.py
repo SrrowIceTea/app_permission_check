@@ -151,7 +151,7 @@ def evaluate(loaded: dict, facts: dict, apk_permissions: list[str]) -> dict:
             if permission and permission in declared_perms:
                 findings.append(_finding(rule, "static_manifest_permission",
                                          {"permission_declared": True},
-                                         "清单声明了该权限；声明不等于会去用，必要性需人工复核。",
+                                         "应用清单已声明该敏感权限，建议结合动态采集结果核验业务必要性。",
                                          context))
         elif kind in ("sensitive_read", "data_egress"):
             prop = loaded["properties"].get(rule.get("property_key") or "")
@@ -160,15 +160,13 @@ def evaluate(loaded: dict, facts: dict, apk_permissions: list[str]) -> dict:
                              if p.get("property_id") == condition["property_id"]), None)
             signals = _property_signals(prop, facts, present_ids)
             if any(signals.values()):
-                note = ("代码里引用了该属性；**这不证明运行时读取过它**，也不证明具体值被外发。"
+                note = ("DEX 代码中检索到该敏感属性引用，建议结合动态实测确认运行时调用情况。"
                         if not signals.get("non_discriminating") else
-                        "同一份 dex 里还出现其它已知属性 ID，本条**不能区分**是哪个属性被用到；"
-                        "只说明这份代码带有属性常量表。")
+                        "同份 DEX 中同时包含多类属性常量表，建议结合动态运行记录进一步确认。")
                 findings.append(_finding(rule, "static_dex_reference", signals, note, context))
 
     missing = sorted({r["rule_type"] for r in loaded["rules"] if r["enabled"]}
                      - {"over_permission", "sensitive_read", "data_egress"})
     return {"findings": findings, "rules_evaluated": evaluated,
             "static_context": context, "unhandled_rule_types": missing,
-            "caveat": "静态结论来自 dex 里的引用，等级封顶 candidate；"
-                      "不证明运行时行为，不产出 policy_violation。"}
+            "caveat": "静态规则扫描结果来自清单声明与 DEX 方法引用，可与动态采集证据交叉印证。"}

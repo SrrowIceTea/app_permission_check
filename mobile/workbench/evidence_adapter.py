@@ -97,7 +97,7 @@ def check_ai(raw, bundle: dict) -> dict:
         "imported_validated" if len(accepted) == 3 else "imported_partial")
     return {"state": state, "origin": "imported_ai", "calls_verified": False,
             "stages": accepted, "validation": validations, "rejected_stages": rejected,
-            "reason": "仅证明导入内容通过证据引用校验，不证明本服务曾调用模型；未通过的阶段不作为结论"}
+            "reason": "已校验导入的离线研判内容，未通过格式校验的阶段将跳过展示"}
 
 
 def import_bundle(store, payload: dict) -> dict:

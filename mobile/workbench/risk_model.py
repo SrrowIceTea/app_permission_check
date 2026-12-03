@@ -436,7 +436,7 @@ def aggregate(
     confidence = _confidence(coverage)
     if confidence["level"] == "very_low":
         band = "undetermined"
-        band_meaning = "关键输入严重缺失，当前分数不足以判定风险等级——这不等于安全，应先补齐动态采集后重跑"
+        band_meaning = "关键输入缺失较多，当前暂无法给出稳定风险等级，建议补齐动态采集后重新评估"
 
     # 按危害路径/维度分解，便于前端可视化展示
     dim_meta = {

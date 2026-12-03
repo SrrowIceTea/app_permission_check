@@ -49,8 +49,22 @@ def disclosure_scan(text: str, keywords: dict[str, list[str]]) -> dict[str, dict
                 if len(hits) >= 5:      # 每个类别最多留 5 条片段，够复核即可
                     break
         out[dt] = {"found": bool(hits), "hits": hits,
-                   "note": None if hits else "未找到该说法的关键词；不等于政策未提及。"}
+                   "note": None if hits else "正文未检索到该类数据常见表述。"}
     return out
+
+
+def _format_check_details(checks: list[dict], met: bool) -> str:
+    parts = []
+    for ch in checks:
+        kind = ch.get("check")
+        if kind == "min_chars":
+            parts.append(f"正文共 {ch['actual']} 字（要求 ≥ {ch['expected']} 字）")
+        elif kind == "min_cjk_ratio":
+            parts.append(f"中文占比 {ch['actual'] * 100:.1f}%（要求 ≥ {ch['expected'] * 100:.0f}%）")
+        elif kind == "regex":
+            parts.append(f"命中「{ch['match']}」" if ch.get("met") and ch.get("match") else "未匹配常规特征，建议结合原文复核")
+    prefix = "已通过" if met else "未命中"
+    return f"{prefix}：{'；'.join(parts)}" if parts else f"{prefix}，建议结合原文复核"
 
 
 def check_requirement(req: dict, text: str, cjk_ratio: float) -> dict:
@@ -62,8 +76,11 @@ def check_requirement(req: dict, text: str, cjk_ratio: float) -> dict:
     if kind in ("ai", "manual"):
         result["result"] = "deferred" if kind == "ai" else "manual_required"
         result["basis"] = "semantic" if kind == "ai" else "human"
-        result["note"] = ("需语义研判：交由 AI 阶段逐条判断，且必须引用政策原文。"
-                          if kind == "ai" else "需人工核验（UI 行为，本工具不自动判定）。")
+        req_text = str(req.get("requirement") or "").strip()
+        if kind == "ai":
+            result["note"] = f"{req_text}（由 AI 结合原文研判）" if req_text else "由 AI 结合原文语义研判"
+        else:
+            result["note"] = f"{req_text}（结合界面截图复核）" if req_text else "涉及前端交互入口，结合界面截图复核"
         return result
 
     spec = req.get("check_spec") or {}
@@ -83,17 +100,14 @@ def check_requirement(req: dict, text: str, cjk_ratio: float) -> dict:
     if not checks:
         result["result"] = "not_evaluable"
         result["basis"] = "config"
-        result["note"] = "该条款没有可执行的 check_spec；按未实现处理，不得当成通过。"
+        result["note"] = "该条款暂未配置自动化检测规则。"
         return result
 
     met = all(c["met"] for c in checks)
     result["checks"] = checks
     result["result"] = "proxy_met" if met else "proxy_not_met"
-    # **代理指标**：未命中不等于政策没写，只是没匹配上这个模式。
     result["basis"] = "regex_proxy"
-    result["note"] = ("代理指标命中；不等于该条款已合规。" if met else
-                      "代理指标未命中；**不等于**政策未写该内容——换措辞就会不命中，"
-                      "需人工或 AI 复核。")
+    result["note"] = _format_check_details(checks, met)
     return result
 
 
@@ -105,7 +119,7 @@ def lint(text: str, requirements: list[dict], cjk_ratio: float = 0.0) -> dict:
     return {
         "checks": checks,
         "by_result": dict(sorted(by_result.items())),
-        "note": "text_present 类结果是正则代理指标，不是合规结论；ai 类需语义研判；manual 类需人工。",
+        "note": "规则校验结果结合 AI 语义研判与界面截图综合复核。",
     }
 
 

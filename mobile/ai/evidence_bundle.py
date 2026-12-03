@@ -31,22 +31,9 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
-sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent / "policy"))
-sys.path.insert(0, str(HERE.parent / "tools"))
-sys.path.insert(0, str(ROOT))
-from bundle_observations import read_jsonl, top_app_frame, build_reads, build_consent, build_flows
 import policy_lint  # noqa: E402
-from local_knowledge import bind_regulations, load_bound_policy
-from mobile.ai.storage_observations import build_storage_crypto
-from mobile.ai.supplemental_observations import build_static, build_network
-from mobile.analyze.bundle_risk import assess_bundle
-import apk_packer_probe  # noqa: E402  加固特征探测：命中即把「结论受限」写进 gaps
-
-HERE_ANALYZE = HERE.parent / "analyze"
-if str(HERE_ANALYZE) not in sys.path:
-    sys.path.insert(0, str(HERE_ANALYZE))
-import coverage_gap  # noqa: E402  C2 静态/动态覆盖差集
+from bundle_observations import read_jsonl, top_app_frame, build_reads, build_consent, build_flows
 
 BUNDLE_VERSION = "1"
 
@@ -73,8 +60,7 @@ def load_rules_meta(db: Path, version: str) -> dict:
                     regs.append({"doc": ref["doc"], "clause": ref["clause"],
                                  "title": ref.get("title")})
     conn.close()
-    regs, scope = bind_regulations(regs)
-    return {"version": version, "knowledge_scope": scope, "enabled_by_type": dict(sorted(by_type.items())),
+    return {"version": version, "enabled_by_type": dict(sorted(by_type.items())),
             "enabled_total": sum(by_type.values()),
             "regulations": sorted(regs, key=lambda x: (x["doc"], x["clause"])),
             "db_sha256": sha256_file(db)}
@@ -105,9 +91,7 @@ def load_category(db: Path, version: str, key: str | None) -> dict:
 
 def build(session: Path, rules_db: Path, *, version: str, policy_store: Path | None,
           findings_path: Path | None, app: dict, include_previews: bool,
-          notes: list[str] | None = None, apk_path: Path | None = None,
-          allow_legacy_policy: bool = False, static_evidence: Path | None = None,
-          static_supplement_path: Path | None = None) -> dict:
+          notes: list[str] | None = None) -> dict:
     gaps: list[str] = []
     # 编排层显式提供的缺口说明。它们**不替代**下面自动发现的缺口，只做补充：
     # 有些限制是样本/环境特有的（例如"该样本的 HTTP 客户端不读系统代理，抓包结构性为空"），
@@ -115,52 +99,18 @@ def build(session: Path, rules_db: Path, *, version: str, policy_store: Path | N
     for note in (notes or []):
         if note and note.strip():
             gaps.append("[orch] " + note.strip())
-
-    # 加固壳检测：命中即如实标注"结论受限"。不提供 APK 时跳过（不制造噪音），
-    # 但那就意味着报告无法提示"样本可能是壳"——所以能传就传。
-    packer = None
-    if apk_path and apk_path.is_file():
-        try:
-            packer = apk_packer_probe.probe(apk_path)
-            packer_note = apk_packer_probe.gap_note(packer)
-            if packer_note:
-                gaps.append(packer_note)
-        except Exception as e:  # noqa: BLE001 —— 探测失败不得拖垮证据包，但必须留痕
-            gaps.append(f"[probe] APK 加固特征探测失败（{e.__class__.__name__}: {e}）："
-                        "本轮无法判断样本是否加壳，结论按未加壳呈现时需留意。")
-    elif apk_path:
-        gaps.append(f"[probe] 指定的 APK 不存在: {apk_path}；未做加固特征探测。")
-
     reads = build_reads(session, gaps)
     consent = build_consent(session, gaps)
     flows, plaintext = build_flows(session, gaps, include_previews=include_previews)
-    storage_crypto = build_storage_crypto(session, app.get("package"), gaps)
-    static = build_static(static_evidence, app, gaps)
-    network = build_network(session, app, gaps)
 
-    # C2 覆盖差集：静态 dex 引用 vs 动态观测。提供了静态产物才算（没跑静态扫描
-    # 时差集没有"静态侧"可言，硬算只会产出误导性的全 dynamic_only）。
-    coverage_gaps = None
-    if static_supplement_path is not None:
-        if static_supplement_path.is_file():
-            try:
-                supp = json.loads(static_supplement_path.read_text(encoding="utf-8"))
-                coverage_gaps = coverage_gap.compute_gaps(supp, reads, flows)
-            except json.JSONDecodeError as e:
-                gaps.append(f"[coverage] 静态补充扫描产物无法解析"
-                            f"（{static_supplement_path.name}: {e}）：覆盖差集未计算")
-        else:
-            gaps.append(f"[coverage] 指定的静态补充扫描产物不存在: {static_supplement_path}；"
-                        "覆盖差集未计算（静态侧盲区本轮不可见）")
-
-    findings = read_jsonl(findings_path, gaps) if findings_path else []
+    findings = read_jsonl(findings_path) if findings_path else []
     if not findings:
         gaps.append("findings.jsonl 缺失或为空：无规则结论（correlate 阶段未跑或没有命中）")
 
     health = {}
     for src, fname in (("privacy", "reads.jsonl"), ("consent", "consent.jsonl"),
                        ("egress", "egress.jsonl")):
-        events = read_jsonl(session / fname, gaps)
+        events = read_jsonl(session / fname)
         armed = next((e for e in events if e.get("ev") == "ARMED"), None)
         start = next((e for e in events if e.get("ev") == "START"), None)
         if start:
@@ -173,37 +123,46 @@ def build(session: Path, rules_db: Path, *, version: str, policy_store: Path | N
     if any(v.get("not_target") for v in health.values()):
         gaps.append("有钩子报了 NOT_TARGET：该进程不在白名单，事件为空是预期的，不是故障")
 
-    policy = load_bound_policy(policy_store, app, rules_db, version,
-                               allow_legacy=allow_legacy_policy)
-    gaps.extend(policy.get("gaps") or [])
-    if not policy.get("available"):
-        gaps.append("本地隐私政策不可用或未匹配APK：隐私政策相关判定不可用")
+    policy = {"available": False}
+    if policy_store and policy_store.exists():
+        metas = sorted(policy_store.glob("policy-*.meta.json"))
+        if metas:
+            meta = json.loads(metas[-1].read_text(encoding="utf-8"))
+            text_file = policy_store / meta["text_file"]
+            text = text_file.read_text(encoding="utf-8") if text_file.exists() else ""
+            reqs = policy_lint.load_requirements(rules_db, version)
+            text_lint = policy_lint.lint(text, reqs, meta.get("cjk_ratio") or 0.0)
+            policy = {"available": True, "source": meta.get("source"),
+                      "source_kind": meta.get("source_kind"),
+                      "raw_sha256": meta.get("raw_sha256"),
+                      "text_sha256": meta.get("text_sha256"),
+                      "extract_status": meta.get("extract_status"),
+                      "chars": meta.get("text_chars"), "title": meta.get("title"),
+                      "text": text,
+                      "lint": text_lint,
+                      "disclosure_scan": policy_lint.disclosure_scan(
+                          text, policy_lint.load_keywords())}
+        else:
+            gaps.append("policy store 里没有 policy-*.meta.json：未取得隐私政策文本")
+    else:
+        gaps.append("未提供 policy store：**隐私政策相关判定全部不可用**")
 
-    bundle = {
+    return {
         "bundle_version": BUNDLE_VERSION,
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
         "app": app,
         "rules": load_rules_meta(rules_db, version),
         "dynamic": {"reads": reads, "consent_timeline": consent, "hook_health": health,
-                    "policy_consent_state": "unknown", "storage_crypto": storage_crypto},
-        "traffic": {"flows": flows, "plaintext_flow_ids": plaintext, "network_observations": network},
-        "static": static,
-        **({"coverage_gaps": coverage_gaps} if coverage_gaps is not None else {}),
+                    "policy_consent_state": "unknown"},
+        "traffic": {"flows": flows, "plaintext_flow_ids": plaintext},
         "findings": [{"rule_id": f.get("rule_id"), "rule_type": f.get("rule_type"),
                       "severity": f.get("severity"), "conclusion_level": f.get("conclusion_level"),
                       "title": f.get("title"), "policy_consent_state": f.get("policy_consent_state"),
                       "permission_state": f.get("permission_state"), "consent_basis": f.get("consent_basis"),
-                      "conclusion_capped_by": f.get("conclusion_capped_by"),
-                      "declared_conclusion_level": f.get("declared_conclusion_level"),
-                      "pairs": f.get("pairs"),
                       "data_type": (f.get("condition") or {}).get("data_type")
                       if isinstance(f.get("condition"), dict) else f.get("data_type"),
                       "evidence_kind": f.get("evidence_kind"),
                       "event_ids": f.get("event_ids"),
-                      # 代码位置要进包：报告里的"代码位置"一栏靠它，只留在
-                      # findings.jsonl 里等于报告看不到（2026-10-20 修）。
-                      "code_locs": f.get("code_locs"),
-                      "code_loc_note": f.get("code_loc_note"),
                       "basis_refs": f.get("basis_refs"),
                       "note": f.get("note")} for f in findings],
         "policy": policy,
@@ -212,16 +171,10 @@ def build(session: Path, rules_db: Path, *, version: str, policy_store: Path | N
                                    if not include_previews else
                                    "**本轮带入了报文预览原文**（--include-previews）",
                     "request_previews_included": include_previews},
-        "packer_probe": packer if packer is not None else {"probed": False,
-                                                           "note": "未提供 APK，未做加固特征探测"},
         "gaps": gaps,
         "counts": {"reads": len(reads), "consent_events": len(consent),
-                   "flows": len(flows), "findings": len(findings),
-                   "storage_crypto_observations": len(storage_crypto["observations"]),
-                   "storage_crypto_findings": len(storage_crypto["findings"])},
+                   "flows": len(flows), "findings": len(findings)},
     }
-    bundle["risk_assessment"] = assess_bundle(bundle)
-    return bundle
 
 
 def main() -> int:
@@ -230,19 +183,10 @@ def main() -> int:
     ap.add_argument("--rules", default=str(ROOT / "mobile" / "rules" / "rules_mobile.db"))
     ap.add_argument("--version", default="36")
     ap.add_argument("--policy-store", default=None)
-    ap.add_argument("--allow-legacy-policy", action="store_true",
-                    help="仅兼容显式指定的旧夹具政策目录；真实应用应使用有版本绑定的政策库")
-    ap.add_argument("--version-code", default=None)
-    ap.add_argument("--static-evidence", type=Path, default=None, help="Same-original-APK workbench-static.json")
     ap.add_argument("--findings", default=None)
     ap.add_argument("--package", required=True)
     ap.add_argument("--app-category", default=None, help="39 类中的 category_key（未声明则留空）")
     ap.add_argument("--apk-sha256", default=None)
-    ap.add_argument("--apk", default=None,
-                    help="样本 APK 路径；提供则做加固特征探测，命中时写入 gaps（结论受限）")
-    ap.add_argument("--static-supplement", default=None,
-                    help="static_mobile_supplement.json 路径（static_scan_thirdparty 产物）；"
-                         "提供则计算 C2 静态/动态覆盖差集，写入 coverage_gaps")
     ap.add_argument("--device", default=None)
     ap.add_argument("--include-previews", action="store_true",
                     help="把报文预览原文一并写入（默认关闭：预览可能含个人信息原文）")
@@ -255,18 +199,12 @@ def main() -> int:
     if not session.is_dir():
         sys.exit(f"[fatal] 会话目录不存在: {session}")
 
-    app = {"package": args.package, "version_code": args.version_code,
-           "apk_sha256": args.apk_sha256, "device": args.device,
+    app = {"package": args.package, "apk_sha256": args.apk_sha256, "device": args.device,
            "app_category": load_category(Path(args.rules), args.version, args.app_category)}
     bundle = build(session, Path(args.rules), version=args.version,
                    policy_store=Path(args.policy_store) if args.policy_store else None,
                    findings_path=Path(args.findings) if args.findings else None,
-                   app=app, include_previews=args.include_previews, notes=args.note,
-                   apk_path=Path(args.apk) if args.apk else None,
-                   allow_legacy_policy=args.allow_legacy_policy,
-                   static_evidence=args.static_evidence,
-                   static_supplement_path=(Path(args.static_supplement)
-                                           if args.static_supplement else None))
+                   app=app, include_previews=args.include_previews, notes=args.note)
 
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
