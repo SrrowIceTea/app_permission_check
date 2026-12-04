@@ -10,6 +10,7 @@ from pathlib import Path
 
 from core.static import jadx, jobs, toolchain
 from mobile.workbench import dynamic_runner, evidence_adapter, health, static_adapter
+from mobile.workbench.emulator_preview import EmulatorPreview
 from mobile.workbench.store import Store
 
 
@@ -18,6 +19,7 @@ class Runtime:
         self.store = Store(storage)
         self.rules, self.version, self.threads = rules.resolve(), version, threads
         self.emulator = emulator
+        self.emulator_preview = EmulatorPreview(emulator)
         self.cache = jobs.Cache(self.store.cache)
         self.registry = jobs.Registry(self.cache)
         self._dec_guard = threading.Lock()

@@ -571,6 +571,7 @@ def explore_app(
         degradation_reason = None
         step_reason = "启发式规则匹配"
         chosen_node_id = None
+        chosen_control = None
 
         # 1) 系统权限与隐私弹窗始终确定性优先处理
         action = _pick_priority_dialog(nodes, package, fg, visited)
@@ -620,7 +621,10 @@ def explore_app(
                     node = llm_out["node"]
                     step_reason = act_obj["reason"]
                     chosen_node_id = act_obj["node_id"]
+                    if node is not None:
+                        chosen_control = {key: node[key] for key in ("id", "label", "rid", "cls", "bounds")}
                     if act_obj["action"] == "done":
+                        step_evidence = capture_step(step_idx + 1, nodes)
                         ts_now = int(time.time() * 1000)
                         _log_step({
                             "step": step_idx + 1, "ts": ts_now, "activity": act_full,
@@ -628,7 +632,7 @@ def explore_app(
                             "action": "done", "node_id": None, "label": "LLM 判断探索完成",
                             "reason": step_reason, "degraded": False,
                             "degradation_reason": None,
-                            "screenshot": None, "bounds": None, "filtered_danger_count": 0,
+                            **step_evidence,
                         })
                         break
                     if act_obj["action"] == "back":
@@ -651,7 +655,7 @@ def explore_app(
                         record_reward()
                         continue
                     if act_obj["action"] == "scroll":
-                        step_evidence = capture_step(step_idx + 1, nodes)
+                        step_evidence = capture_step(step_idx + 1, nodes, tuple(node["bounds"]) if node else None)
                         ts_now = int(time.time() * 1000)
                         do_swipe(act_obj["direction"] or "down")
                         timeline.append({
@@ -664,6 +668,7 @@ def explore_app(
                             "step": step_idx + 1, "ts": ts_now, "activity": act_full,
                             "engine": eff_engine, "decision_source": "llm",
                             "action": "scroll", "node_id": chosen_node_id,
+                            "control": chosen_control,
                             "label": f"滑动 {act_obj['direction'] or 'down'}",
                             "reason": step_reason, "degraded": False,
                             "degradation_reason": None, **step_evidence,
@@ -732,6 +737,7 @@ def explore_app(
             "step": step_idx + 1, "ts": ts_now, "activity": act_full,
             "engine": eff_engine, "decision_source": decision_source,
             "action": action["kind"], "node_id": chosen_node_id,
+            "control": chosen_control,
             "label": action["label"], "reason": step_reason,
             "degraded": degraded, "degradation_reason": degradation_reason, **step_evidence,
         })

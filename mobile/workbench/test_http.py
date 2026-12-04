@@ -2,12 +2,15 @@
 from __future__ import annotations
 
 import http.client
+import io
 import json
 import tempfile
 import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+
+from PIL import Image
 
 from mobile.workbench.runtime import Runtime
 from mobile.workbench.server import create_server
@@ -42,7 +45,7 @@ class HttpTest(unittest.TestCase):
         response = conn.getresponse()
         status, content, raw = response.status, response.getheader("Content-Type"), response.read()
         conn.close()
-        return status, json.loads(raw) if content.startswith("application/json") else raw, content
+        return status, json.loads(raw) if content and content.startswith("application/json") else raw, content
 
     def test_health_tasks_and_same_origin_frontend(self):
         with patch("core.static.toolchain.describe", return_value={}), \
@@ -97,6 +100,92 @@ class HttpTest(unittest.TestCase):
         self.assertEqual(code, 415)
         code, _, _ = self.request("POST", "/api/apk", headers={"Content-Length": str(513 << 20)})
         self.assertEqual(code, 413)
+
+    def test_ui_preview_and_replay_frame_evidence(self):
+        preview = "/api/emulator/preview"
+        self.assertEqual(self.request("GET", preview)[0], 403)
+        with patch.object(self.runtime.emulator_preview, "frame", return_value=("live", "emulator-5580", b"jpeg")):
+            self.assertEqual(self.request("GET", preview, headers={"X-VScan-Preview": "1"}),
+                             (200, b"jpeg", "image/jpeg"))
+        task = self.runtime.store.create(mode="audit", origin="uploaded_apk", name="Fixture", apk={}, rules={})
+        tid = task["id"]
+        directory = self.runtime.store.task_dir(tid)
+        run = "0123456789abcdef"
+        folder = directory / "ui-replays" / run
+        video = b"example mp4 binary"
+        write_json(folder / "recording.json",
+                   {"size": len(video), "started_at": "2026-12-03T00:00:00Z", "source_sha256": "fixture"})
+        (folder / "video.mp4").write_bytes(video)
+        _, catalog, _ = self.request("GET", "/api/ui-replays")
+        item = catalog["runs"][0]
+        self.assertEqual((item["task_id"], item["id"]), (tid, run))
+        self.assertEqual(self.request("GET", item["video_url"], headers={"Range": "bytes=3-7"}),
+                         (206, video[3:8], "video/mp4"))
+        self.assertEqual(self.request("GET", item["video_url"], headers={"Range": "bytes=250-"})[:2],
+                         (416, b""))
+        image = io.BytesIO()
+        Image.new("RGB", (20, 30)).save(image, "PNG")
+        url = f"/api/tasks/{tid}/ui-replays/{run}/frames?time_ms=2000"
+        headers = {"Content-Type": "image/png", "X-VScan-UI-Evidence": "1"}
+        self.assertEqual(self.request("POST", url, b"invalid", headers)[0], 400)
+        code, frame, _ = self.request("POST", url, image.getvalue(), headers)
+        self.assertEqual(code, 201)
+        self.assertEqual(frame["time_ms"], 2000)
+        self.assertEqual(self.request("POST", url, image.getvalue(), headers)[1], frame)
+        _, evidence, _ = self.request("GET", f"/api/tasks/{tid}/evidence")
+        self.assertEqual(evidence["ui_frames"], [frame])
+        self.assertEqual(self.request("GET", frame["url"]), (200, image.getvalue(), "image/png"))
+
+    def test_legacy_storyboard_can_save_a_step(self):
+        task = self.runtime.store.create(mode="audit", origin="uploaded_apk", name="Earlier fixture", apk={}, rules={})
+        tid = task["id"]
+        session = self.runtime.store.task_dir(tid) / "dynamic-session"
+        session.mkdir()
+        Image.new("RGB", (20, 30)).save(session / "step_03.png")
+        (session / "exploration.jsonl").write_text(
+            '{"screenshot":"step_03.png","label":"打开首页"}\n', encoding="utf-8")
+        _, catalog, _ = self.request("GET", "/api/ui-replays")
+        item = catalog["runs"][0]
+        self.assertEqual(item["kind"], "storyboard")
+        self.assertEqual(item["steps"][0]["title"], "打开首页")
+        path = f"/api/tasks/{tid}/ui-replays/storyboard/frames?step=step_03.png"
+        code, frame, _ = self.request("POST", path, b"", {"X-VScan-UI-Evidence": "1"})
+        self.assertEqual(code, 201)
+        self.assertEqual((frame["kind"], frame["step"]), ("storyboard", "step_03.png"))
+
+    def test_archived_steps_link_selected_controls_and_saved_evidence(self):
+        from mobile.workbench import ui_steps
+
+        task = self.runtime.store.create(mode="audit", origin="uploaded_apk", name="UI fixture", apk={}, rules={})
+        tid = task["id"]
+        directory = self.runtime.store.task_dir(tid)
+        session = directory / "dynamic-session"
+        session.mkdir()
+        Image.new("RGB", (20, 30)).save(session / "step_01.png")
+        row = {"step": 1, "ts": 1000, "screenshot": "step_01.png", "action": "explore",
+               "decision_source": "llm", "label": "打开首页", "activity": "fixture/.Home",
+               "control": {"id": 2, "label": "打开首页", "rid": "home"}}
+        (session / "exploration.jsonl").write_text(json.dumps(row) + "\n", encoding="utf-8")
+        timeline = [{"evidence_id": "UI-1", "ts": 1000, "screenshot": "step_01.png"},
+                    {"evidence_id": "UI-2", "ts": 7600, "action": "monkey"}]
+        steps = ui_steps.recorded_steps(session, timeline, since=900)
+        run_id = "aabbccdd00112233"
+        archive = directory / "ui-replays" / run_id
+        ui_steps.archive(session, archive, steps, "2026-12-03T00:00:00Z", 900)
+        ui_steps.store_observations(directory, run_id,
+            [{"ts": 1200, "data_type": "定位", "evidence_id": "READ-1"}], [])
+        (session / "step_01.png").unlink()
+        _, catalog, _ = self.request("GET", "/api/ui-replays")
+        run = catalog["runs"][0]
+        first, second = run["steps"]
+        self.assertEqual((first["scene"], first["decision_source"], first["control"]["rid"]),
+                         ("控件点击", "llm", "home"))
+        self.assertEqual((first["time_ms"], first["evidence_id"], second["action"]), (100, "UI-1", "monkey"))
+        self.assertEqual(first["observations"]["reads"], [{"label": "定位", "evidence_id": "READ-1"}])
+        self.assertEqual(self.request("GET", first["url"])[0], 200)
+        path = f"/api/tasks/{tid}/ui-replays/{run_id}/frames?step=step_01.png"
+        code, frame, _ = self.request("POST", path, b"", {"X-VScan-UI-Evidence": "1"})
+        self.assertEqual((code, frame["run_id"], frame["step"]), (201, run_id, "step_01.png"))
 
     def test_rejects_external_browser_origin_and_host(self):
         code, _, _ = self.request("POST", "/api/evidence/import", bundle(),

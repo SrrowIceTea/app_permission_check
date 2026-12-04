@@ -2,6 +2,7 @@ const paths = {
  grid:'M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z',
  scan:'M4 8V4h4 M16 4h4v4 M20 16v4h-4 M8 20H4v-4 M7 12h10',
  pulse:'M3 12h4l3-7 4 14 3-7h4', book:'M3 4h7l2 2 2-2h7v15h-7l-2 2-2-2H3z M12 6v15',
+ video:'M3 5h18v14H3z M10 9l5 3-5 3z',
  report:'M6 3h9l4 4v14H6z M14 3v5h5 M9 12h7 M9 16h7',
  upload:'M12 16V3 M7 8l5-5 5 5 M4 15v6h16v-6',
  arrow:'M5 12h14 M13 6l6 6-6 6', search:'M10 17a7 7 0 1 0 0-14 7 7 0 0 0 0 14 M15 15l6 6',

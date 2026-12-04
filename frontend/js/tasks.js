@@ -1,5 +1,6 @@
 import {state,selectTask} from './state.js';
 import {h,icon,button,badge,header,empty,panel,table,date,stateLabels} from './ui.js';
+import {emulatorPreview} from './emulator-preview.js';
 export function chooseApk(){document.querySelector('#apk-input').click();}
 export function chooseBundle(){document.querySelector('#bundle-input').click();}
 function capabilities(){
@@ -7,11 +8,20 @@ function capabilities(){
  const dev=health?.device;const ai=health?.ai;
  const items=[
   ['scan','静态分析',caps?.static,`aapt2 / dexdump · MOB-${health?.rules?.version||'—'}`],
-  ['code','源码反编译',caps?.decompile,'JADX / Java · 上传后后台自动反编译'],
+  ['code','源码反编译',caps?.decompile,'JADX / Java'],
   ['pulse','动态采集',caps?.dynamic,dev?.reason||'等待 Android 模拟器启动'],
-  ['book','在线 AI 研判',caps?.ai,ai?.reason||'配置 VSCAN_LLM_* 环境变量']
+  ['book','在线 AI 研判',caps?.ai,ai?.model||ai?.reason||'配置 VSCAN_LLM_* 环境变量']
  ];
- return h('div',{class:'capabilities'},items.map(([name,title,cap,desc])=>h('div',{class:'capability'},h('span',{class:'capability-icon'},icon(name)),h('div',{class:'capability-text'},title,h('small',{},cap?.missing?.length?`未选定 ${cap.missing.join(' / ')}`:desc)),badge(!health?'unknown':cap?.available?'done':cap?.booting?'running':'blocked',!health?'未连接':cap?.available?'就绪':cap?.booting?'启动中':'未就绪'))));
+ return h('section',{class:'panel overview-environment','aria-labelledby':'overview-environment-title'},
+  h('h2',{id:'overview-environment-title'},'运行环境状态'),
+  h('div',{class:'capabilities'},items.map(([name,title,cap,desc])=>{
+   const state=!health?'unknown':cap?.available?'done':cap?.booting?'running':'blocked';
+   const label={unknown:'未连接',done:'就绪',running:'启动中',blocked:'未就绪'}[state];
+   return h('div',{class:'capability'},h('span',{class:'capability-icon'},icon(name)),
+    h('div',{class:'capability-text'},
+     h('div',{class:'capability-label'},h('span',{},title),badge(state,label)),
+     h('small',{},cap?.missing?.length?`未选定 ${cap.missing.join(' / ')}`:desc)));
+  })));
 }
 function jobCard(){
  const job=state.job;if(!job)return null;
@@ -50,18 +60,19 @@ export function renderTasks(){
    button('删除',()=>window.dispatchEvent(new CustomEvent('lab:delete',{detail:task.id})),'ghost row-danger')))));
  const tbl=rows.length?table(['应用 / 风险量化','阶段','状态','时间',''],rows,x=>x):null;
  if(tbl)tbl.classList.add('task-table-wrap');
- const body=h('div',{},
-  header('AUDIT OVERVIEW','任务总览','直接将 APK 拖入窗口任意位置，或点击右上角按钮上传，自动完成全链路检测。',[
-   button('上传 APK 检测',chooseApk,'primary','upload')]),
-  h('div',{class:'summary-strip'},
+ const summary=h('div',{class:'summary-strip overview-summary'},
    h('div',{class:'summary-item'},h('label',{},'检测任务'),h('strong',{},tasks.length),h('small',{},'当前工作空间样本')),
    h('div',{class:'summary-item'},h('label',{},'静态完成'),h('strong',{},completed),h('small',{},'权限与 DEX 敏感 API')),
    h('div',{class:'summary-item'},h('label',{},'动态完成'),h('strong',{},dynDone),h('small',{},'主动交互与流量抓包')),
-   h('div',{class:'summary-item'},h('label',{},'PDF 报告'),h('strong',{},state.reports.length),h('small',{},'可在线预览与下载'))));
- const job=jobCard();if(job)body.append(h('div',{class:'section-gap'},job));
- body.append(h('div',{class:'tasks-layout section-gap'},
-  panel('最近任务',tasks.length?`共 ${tasks.length} 个检测任务 · 拖入新 APK 自动开始`:'直接将 APK 拖入窗口任意位置即可开始',tbl||empty('工作空间已就绪','直接将 APK 拖入窗口任意位置，或点击右上角「上传 APK 检测」。','upload',button('选择 APK 文件',chooseApk,'primary','upload'))),
-  panel('运行环境状态','实时检测 SDK、JADX、模拟器与大模型状态',capabilities())));
+   h('div',{class:'summary-item'},h('label',{},'PDF 报告'),h('strong',{},state.reports.length),h('small',{},'可在线预览与下载')));
+ const recent=panel('最近任务',tasks.length?`共 ${tasks.length} 个检测任务 · 拖入新 APK 自动开始`:'直接将 APK 拖入窗口任意位置即可开始',tbl||empty('工作空间已就绪','直接将 APK 拖入窗口任意位置，或点击右上角「上传 APK 检测」。','upload',button('选择 APK 文件',chooseApk,'primary','upload')));
+ const body=h('div',{},
+  capabilities(),
+  header('AUDIT OVERVIEW','任务总览','直接将 APK 拖入窗口任意位置，或点击右上角按钮上传，自动完成全链路检测。',[
+   button('上传 APK 检测',chooseApk,'primary','upload')]),
+  h('div',{class:'tasks-layout overview-layout'},
+   h('div',{class:'overview-main'},summary,jobCard(),recent),
+   emulatorPreview()));
  if(state.error)body.append(h('div',{class:'notice error section-gap'},icon('link'),state.error));
  return body;
 }

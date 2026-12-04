@@ -9,7 +9,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from core.static import jadx, jobs
-from mobile.workbench import dynamic_runner, evidence_adapter, health, reports, static_adapter
+from mobile.workbench import dynamic_runner, emulator_preview, evidence_adapter, health, reports, static_adapter, ui_replays
 
 MAX_JSON_BYTES = 16 * 1024 * 1024
 
@@ -46,6 +46,10 @@ def get(handler) -> None:
     path, query = unquote(parsed.path), parse_qs(parsed.query)
     if path == "/api/health":
         return handler.json(health.describe(runtime.rules, runtime.version, emulator=runtime.emulator))
+    if path == "/api/emulator/preview":
+        return emulator_preview.serve(handler)
+    if path == "/api/ui-replays":
+        return handler.json({"runs": ui_replays.catalog(runtime.store)})
     if path == "/api/tasks":
         tasks = [public_task(task, runtime) for task in runtime.store.list()]
         return handler.json({"tasks": tasks, "count": len(tasks)})
@@ -53,6 +57,19 @@ def get(handler) -> None:
         values = reports.catalog(runtime.store)
         return handler.json({"reports": values, "count": len(values)})
     parts = path.strip("/").split("/")
+    if parts[:2] == ["api", "tasks"] and (
+        (len(parts) == 6 and parts[3] == "ui-replays" and parts[5] == "video")
+        or (len(parts) == 7 and parts[3] == "ui-replays" and parts[5] == "steps")
+        or (len(parts) == 5 and parts[3] == "ui-frames")
+    ):
+        if _task(handler, parts[2]) is None:
+            return
+        directory = runtime.store.task_dir(parts[2])
+        if parts[3] == "ui-frames":
+            return handler.file(ui_replays.frame_path(directory, parts[4]), "image/png")
+        if len(parts) == 7:
+            return handler.file(ui_replays.step_path(directory, parts[4], parts[6]), "image/png")
+        return ui_replays.serve_video(handler, directory, parts[4])
     if len(parts) == 3 and parts[:2] == ["api", "jobs"]:
         job = runtime.job(parts[2])
         return handler.json(job or {"error": "没有这个任务", "code": "job_not_found"},
@@ -90,9 +107,11 @@ def get(handler) -> None:
         if action == "static":
             return handler.json(static_adapter.result(runtime.store, task))
         if action == "evidence":
-            return handler.json(evidence_adapter.result(
+            result = evidence_adapter.result(
                 runtime.store, task, rules_db=runtime.rules, version=runtime.version
-            ))
+            )
+            result["ui_frames"] = ui_replays.frames(runtime.store.task_dir(task["id"]), task["id"])
+            return handler.json(result)
         cache = runtime.store.cache_dir(task)
         if action == "tree":
             files = jadx.load_tree(cache) if cache else []
@@ -186,6 +205,21 @@ def post(handler) -> None:
     parsed = urlsplit(handler.path)
     path, query = unquote(parsed.path), parse_qs(parsed.query)
     parts = path.strip("/").split("/")
+    if len(parts) == 6 and parts[:2] == ["api", "tasks"] and parts[3] == "ui-replays" and parts[5] == "frames":
+        if _task(handler, parts[2]) is None:
+            return
+        if handler.headers.get("X-VScan-UI-Evidence") != "1":
+            return handler.json({"error": "请从回放页面保存证据", "code": "evidence_header_required"}, 403)
+        size = length(handler, ui_replays.MAX_FRAME_BYTES)
+        if size is None:
+            return
+        if "step" not in query and handler.headers.get("Content-Type") != "image/png":
+            return handler.json({"error": "仅支持 PNG 截图", "code": "content_type"}, 415)
+        handler.connection.settimeout(10)
+        raw = handler.rfile.read(size)
+        if len(raw) != size:
+            raise ValueError("截图上传不完整")
+        return handler.json(ui_replays.save_frame(runtime.store, parts[2], parts[4], query, raw), 201)
     if len(parts) == 4 and parts[:2] == ["api", "jobs"] and parts[3] == "cancel":
         return handler.json({"cancelled": runtime.cancel(parts[2]),
                              "note": "运行中任务在当前步骤可停止时取消"})

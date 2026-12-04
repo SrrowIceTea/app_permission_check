@@ -11,7 +11,7 @@ from contextlib import ExitStack
 from pathlib import Path
 
 from mobile.ai import llm_client
-from mobile.workbench import frida_monitor, pcap_extract, policy_resolver, risk_model, ui_explorer
+from mobile.workbench import frida_monitor, pcap_extract, policy_resolver, risk_model, ui_explorer, ui_recording, ui_steps
 from mobile.workbench.store import ROOT, now, read_json, write_json
 
 APPOPS_MAP = {
@@ -272,7 +272,7 @@ def run_dynamic(runtime, task_id: str, job, *, serial: str | None = None, durati
                 previous = counts
                 return reward or -0.5
 
-            ui_res = ui_explorer.explore_app(
+            ui_res = ui_recording.explore(
                 adb, target_serial, package, component, session_dir,
                 duration_s=duration_s, max_steps=16, engine=eff_engine, llm_config=llm_cfg,
                 reward_fn=step_reward, bandit_path=cache / "ui_bandit.json",
@@ -310,6 +310,7 @@ def run_dynamic(runtime, task_id: str, job, *, serial: str | None = None, durati
         reads = frida_sess.reads + appops_reads
         consent = frida_sess.consent + ui_res["timeline"]
         flows = frida_sess.flows + pcap_flows
+        cleanup("UI 步骤时序关联", ui_steps.store_observations, task_dir, ui_res.get("ui_replay_id"), reads, flows)
         notices = ui_res.get("notices", [])
         job.stage = "提取隐私政策与条款检查"
         policy_obj = policy_resolver.resolve_policy(

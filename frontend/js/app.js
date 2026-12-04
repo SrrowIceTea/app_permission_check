@@ -7,7 +7,8 @@ import {renderStatic} from './static.js';
 import {renderEvidence} from './evidence.js';
 import {renderPolicy} from './policy-ai.js';
 import {renderReports} from './reports.js';
-const views={tasks:['任务总览','grid',renderTasks],risk:['风险量化','shield',renderRisk],static:['静态发现','scan',renderStatic],evidence:['动态证据','pulse',renderEvidence],policy:['政策与研判','book',renderPolicy],reports:['报告中心','report',renderReports]};
+import {renderUiReplays} from './ui-replays.js';
+const views={tasks:['任务总览','grid',renderTasks],risk:['风险量化','shield',renderRisk],static:['静态发现','scan',renderStatic],evidence:['动态证据','pulse',renderEvidence],replays:['历史 UI 回放','video',renderUiReplays],policy:['政策与研判','book',renderPolicy],reports:['报告中心','report',renderReports]};
 let renderSequence=0,pollTimer=null,bootTimer=null,lastViewKey='';
 const STAGE_LABEL={done:'已完成',running:'运行中',queued:'排队中',partial:'部分完成',failed:'失败',blocked:'受阻',not_requested:'待执行',cancelled:'已取消'};
 function syncTheme(){
@@ -95,7 +96,7 @@ async function render(){
  try{
   const content=await views[state.view][2]();
   if(token===renderSequence){
-   view.replaceChildren(content);
+   if(view.firstElementChild!==content)view.replaceChildren(content);
    if(switched){
     view.classList.remove('view-enter');void view.offsetWidth;view.classList.add('view-enter');
     lastViewKey=viewKey;

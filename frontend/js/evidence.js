@@ -120,11 +120,23 @@ function flowCard(flow){
   h('details',{},h('summary',{},'原始流量证据'),json(flow)));
 }
 
+function frameEvidence(frames){
+ const shots=frames.map(frame=>{
+  const title=frame.kind==='storyboard'?`步骤 ${frame.step.slice(5,-4)}`:
+   `录像 ${(frame.time_ms/1000).toFixed(1)} 秒`;
+  return h('button',{class:'shot-card',type:'button',onclick:()=>openLightbox(frame.url,title)},
+   h('img',{src:frame.url,alt:title,loading:'lazy'}),h('span',{},title));
+ });
+ return h('div',{class:'section-gap'},panel('UI 截图证据',null,h('div',{class:'panel-body shot-grid'},shots)));
+}
+
 export async function renderEvidence(){
  const task=selectedTask();
  const root=h('div',{},header('DYNAMIC EVIDENCE','动态证据','展示模拟器自动运行期间捕获的敏感 API 读取、AI 主动交互故事板、网络流量与现场截图。'));
  if(!task){root.append(panel('会话证据',null,empty('还没有动态证据','上传 APK 后将自动在模拟器中运行并采集动态证据。','pulse')));return root;}
  const data=await get(`/api/tasks/${task.id}/evidence`);
+ const frames=safeList(data.ui_frames);
+ if(frames.length)root.append(frameEvidence(frames));
  if(!data.available){
   const dynState=task.stages?.dynamic?.state;
   const msg=['queued','running'].includes(dynState)?'正在模拟器中自动执行动态采集与流量抓包，完成后将自动展示…':(task.stages?.dynamic?.reason||data.reason||'上传 APK 时会自动执行动态采集，请确认模拟器已在线。');
