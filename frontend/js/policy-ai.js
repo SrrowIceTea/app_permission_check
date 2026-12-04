@@ -39,7 +39,7 @@ const LINT_BADGE = {
 
 export async function renderPolicy(){
  const task=selectedTask();
- const root=h('div',{},header('POLICY & ASSESSMENT','政策与研判','综合 APK 内置/官方链接/首启弹窗隐私政策、静态规则与动态实测行为，自动完成合规研判。'));
+ const root=h('div',{},header('POLICY & ASSESSMENT','政策与研判',null));
  if(!task){root.append(panel('政策与 AI 研判',null,empty('还没有检测任务','上传 APK 后将自动提取隐私政策并生成在线 AI 合规研判。','book')));return root;}
  const data=await get(`/api/tasks/${task.id}/evidence`);const policy=data.bundle?.policy;const ai=data.ai||{state:'not_run'};const review=data.ai_review;
   const safeUrl=safeHttpUrl(policy?.url);
@@ -82,7 +82,7 @@ export async function renderPolicy(){
     return h('tr',{},h('td',{class:'mono',style:'white-space:nowrap'},c.req_id),h('td',{},c.title),h('td',{},badge(tone,lbl)),h('td',{},formatCheckNote(c)));
    })
   );
-  root.append(h('div',{class:'section-gap'},panel('政策合规条款检查',`共 ${checks.length} 条必备告知条款（基于 MOB 规则库）`,lintWrap)));
+  root.append(h('div',{class:'section-gap'},panel('政策合规条款检查',`共 ${checks.length} 条`,lintWrap)));
  }
  const gaps=safeList(data.gaps);
  if(gaps.length)root.append(h('div',{class:'section-gap'},panel('运行记录与缺口',null,h('div',{class:'panel-body'},h('ul',{class:'gaps'},gaps.map(g=>h('li',{},typeof g==='object'?g.detail||JSON.stringify(g):g)))))));

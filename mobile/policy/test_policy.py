@@ -60,6 +60,24 @@ class ExtractTest(unittest.TestCase):
         # latin-1 兜底不会失败；关键是 status 字段存在且不是静默空正文
         self.assertIn("status", ex)
 
+    def test_binary_and_media_payloads_are_not_text(self):
+        for raw, mime in ((b"\xff\xd8\xff" + b"x" * 500, ""),
+                          (b"\x89PNG\r\n\x1a\n" + b"x" * 500, "text/html"),
+                          (b"plain", "APPLICATION/PDF"), (b"x\x00" * 10, "")):
+            with self.subTest(raw=raw[:8], mime=mime):
+                ex = policy_extract.extract(raw, content_type=mime, source="sample")
+                self.assertEqual((ex["status"], ex["decode_error"], ex["text"], ex["chars"]),
+                                 ("decode_failed", "binary_or_media_payload", "", 0))
+                self.assertEqual(ex["raw_bytes"], len(raw))
+
+    def test_json_menus_are_not_policy_text(self):
+        raw = json.dumps({"menu": ["privacy policy"] * 50}).encode()
+        for data, mime in ((raw, "text/plain"), (b'\xef\xbb\xbf [1,2]', ""),
+                           (b"not json", "application/problem+JSON")):
+            with self.subTest(mime=mime):
+                ex = policy_extract.extract(data, content_type=mime)
+                self.assertEqual((ex["status"], ex["text"], ex["chars"]), ("non_policy_json", "", 0))
+
     def test_html_entities_unescaped(self):
         ex = policy_extract.extract("<html><body><p>甲&amp;乙&nbsp;丙</p></body></html>".encode(),
                                     content_type="text/html", source="ent")

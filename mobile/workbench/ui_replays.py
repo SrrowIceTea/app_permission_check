@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import io
 import re
+from datetime import datetime, timezone
 from pathlib import Path
 
 from PIL import Image
@@ -51,6 +52,18 @@ def step_path(directory, run_id, name):
     return None
 
 
+def _storyboard_started_at(directory, steps, updated_at):
+    stamps = [step["ts"] for step in steps if step["ts"] is not None]
+    if stamps:
+        timestamp = min(stamps) / 1000
+    else:
+        try:
+            timestamp = (directory / "dynamic-session").stat().st_mtime
+        except OSError:
+            return updated_at
+    return datetime.fromtimestamp(timestamp, timezone.utc).isoformat()
+
+
 def catalog(store):
     runs = []
     with store.lock:
@@ -79,7 +92,8 @@ def catalog(store):
             if not has_archived_steps and (steps := ui_steps.legacy_steps(directory)):
                 recent.append({**detail, "id": "storyboard", "kind": "storyboard",
                                "steps": _with_step_urls(steps, f"{_task_url(task_id)}/artifact"),
-                               "started_at": task["updated_at"], "video_url": None})
+                               "started_at": _storyboard_started_at(directory, steps, task["updated_at"]),
+                               "video_url": None})
             runs.extend(recent)
     return sorted(runs, key=lambda run: run["started_at"], reverse=True)
 

@@ -35,7 +35,7 @@ export function button(label,action,style='secondary',name=null) {
 }
 export const stateLabels={done:'已完成',running:'运行中',queued:'排队中',failed:'失败',blocked:'不可用',partial:'部分可用',not_requested:'未执行',not_run:'未运行',not_probed:'未探测',cancelled:'已取消',denied:'被拒绝',error:'调用异常',call_only:'仅调用',unknown:'待核实',obtained:'已取得',empty:'空返回',ok:'正常',candidate:'候选',observed:'实测观测',correlated:'时序关联',possible:'可能',confirmed:'证据确认',high:'高',medium:'中',low:'低',info:'提示',critical:'严重',undetermined:'证据不足'};
 export function badge(state,label=null) {return h('span',{class:`badge ${['done','ok','obtained','low'].includes(state)?'green':['failed','high','critical'].includes(state)?'red':['partial','candidate','running','medium','unknown','undetermined'].includes(state)?'amber':'neutral'}`},label||stateLabels[state]||state||'未知');}
-export function header(kicker,title,description,actions=[]) {return h('div',{class:'page-heading'},h('div',{},h('div',{class:'eyebrow'},kicker),h('h1',{},title),h('p',{},description)),h('div',{class:'heading-actions'},actions));}
+export function header(kicker,title,description,actions=[]) {return h('div',{class:'page-heading'},h('div',{},kicker?h('div',{class:'eyebrow'},kicker):null,h('h1',{},title),description?h('p',{},description):null),h('div',{class:'heading-actions'},actions));}
 export function empty(title,description,name='file',action=null) {return h('div',{class:'empty-state'},h('span',{class:'empty-icon'},icon(name)),h('h3',{},title),h('p',{},description),action);}
 export function panel(title,subtitle,body,actions=null) {return h('section',{class:'panel'},h('div',{class:'panel-heading'},h('div',{},h('h2',{},title),subtitle?h('p',{},subtitle):null),actions),body);}
 export function metric(label,value,note,name) {return h('div',{class:'metric'},h('div',{class:'metric-top'},h('span',{},label),icon(name)),h('div',{class:'metric-value'},value===null||value===undefined?'—':value),h('p',{},note));}
@@ -103,7 +103,7 @@ export function renderMarkdown(text){
   }
   if(/^(?:---+|\*\*\*+|___+)$/.test(line)){flush();box.append(h('hr'));continue;}
   const hm=line.match(/^(#{1,4})\s+(.+)$/);
-  if(hm){flush();const lvl=hm[1].length<=2?'h3':'h4';box.append(h(lvl,{},inlineMd(hm[2])));continue;}
+  if(hm){flush();const map={1:'h2',2:'h3',3:'h4',4:'h5'};box.append(h(map[hm[1].length]||'h4',{},inlineMd(hm[2])));continue;}
   if(line.includes('|')&&i+1<lines.length&&isMdSep(lines[i+1])){
    flush();
    const headers=splitMdRow(line);i+=2;
@@ -127,10 +127,11 @@ export function renderMarkdown(text){
    box.append(h('blockquote',{class:'md-quote'},qs.map(q=>h('p',{},inlineMd(q)))));
    continue;
   }
+  const indent=raw.length-raw.trimStart().length;
   const um=line.match(/^[-*•]\s+(.+)$/);
-  if(um){if(!list||listTag!=='ul'){flush();list=h('ul');listTag='ul';}list.append(h('li',{},inlineMd(um[1])));continue;}
+  if(um){if(!list||listTag!=='ul'){flush();list=h('ul');listTag='ul';}list.append(h('li',indent>=2?{class:'md-sub'}:{},inlineMd(um[1])));continue;}
   const om=line.match(/^\d+[.)]\s+(.+)$/);
-  if(om){if(!list||listTag!=='ol'){flush();list=h('ol');listTag='ol';}list.append(h('li',{},inlineMd(om[1])));continue;}
+  if(om){if(!list||listTag!=='ol'){flush();list=h('ol');listTag='ol';}list.append(h('li',indent>=2?{class:'md-sub'}:{},inlineMd(om[1])));continue;}
   flush();box.append(h('p',{},inlineMd(line)));
  }
  flush();

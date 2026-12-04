@@ -2,12 +2,252 @@
 from __future__ import annotations
 
 import json
+import re
+import shutil
+import sqlite3
+import subprocess
+import time
+from contextlib import closing
 from pathlib import Path
 
-from core.static import analysis, jadx, static_rules, toolchain
+from core.static import analysis, jadx, static_rules, toolchain, winpath
 from mobile.tools.static_scan_thirdparty import supplement
 from mobile.workbench.health import rules_info, tool_selection
 from mobile.workbench.store import now, read_json, write_json
+
+
+RULE_TYPE_LABELS = {
+    "over_permission": "清单权限复核",
+    "sensitive_read": "敏感 API 读取",
+    "no_consent_read": "同意或授权前读取",
+    "data_egress": "读取后外发",
+    "over_collection": "超范围收集",
+    "plaintext_transmission": "明文传输",
+    "third_party_share": "第三方共享",
+    "policy_mismatch": "政策披露不符",
+}
+_LEGACY_COPY = re.compile("清单声明需必要性复核|不等于|人工复核|不证明|等级封顶|仅供参考|不构成违规认定")
+
+PERMISSION_API_HINTS: dict[str, tuple[str, ...]] = {
+    "ACCESS_FINE_LOCATION": ("requestLocationUpdates", "getLastKnownLocation", "getCurrentLocation", "requestSingleUpdate", "LocationManager", "getCellLocation", "getAllCellInfo"),
+    "ACCESS_COARSE_LOCATION": ("getLastKnownLocation", "requestLocationUpdates", "getCellLocation", "getAllCellInfo", "LocationManager"),
+    "ACCESS_BACKGROUND_LOCATION": ("requestLocationUpdates", "getLastKnownLocation", "addGeofences", "LocationManager"),
+    "READ_CONTACTS": ("ContactsContract", "CommonDataKinds"),
+    "READ_CALL_LOG": ("CallLog",),
+    "READ_SMS": ("SmsManager", "Telephony$Sms"),
+    "READ_CALENDAR": ("CalendarContract",),
+    "CAMERA": ("openCamera", "CameraManager", "takePicture", "CameraDevice"),
+    "RECORD_AUDIO": ("AudioRecord", "MediaRecorder", "startRecording"),
+    "READ_PHONE_STATE": ("getDeviceId", "getImei", "getMeid", "getSubscriberId", "getSimSerialNumber", "TelephonyManager"),
+    "READ_PHONE_NUMBERS": ("getLine1Number", "getActiveSubscriptionInfoList", "TelephonyManager"),
+    "READ_EXTERNAL_STORAGE": ("getExternalStorageDirectory", "getExternalStoragePublicDirectory", "MediaStore"),
+    "WRITE_EXTERNAL_STORAGE": ("getExternalStorageDirectory", "getExternalStoragePublicDirectory", "MediaStore"),
+    "READ_MEDIA_IMAGES": ("MediaStore",),
+    "READ_MEDIA_VIDEO": ("MediaStore",),
+    "QUERY_ALL_PACKAGES": ("getInstalledPackages", "getInstalledApplications", "queryIntentActivities"),
+    "ACCESS_WIFI_STATE": ("getConnectionInfo", "getScanResults", "getWifiState", "WifiManager"),
+    "CHANGE_WIFI_STATE": ("setWifiEnabled", "startScan", "WifiManager"),
+    "ACCESS_NETWORK_STATE": ("getActiveNetworkInfo", "getNetworkCapabilities", "ConnectivityManager"),
+    "INTERNET": ("openConnection", "HttpURLConnection", "OkHttpClient"),
+    "BLUETOOTH": ("BluetoothAdapter", "getBondedDevices", "startDiscovery"),
+    "BLUETOOTH_CONNECT": ("BluetoothAdapter", "getBondedDevices", "BluetoothDevice"),
+    "GET_ACCOUNTS": ("getAccounts", "getAccountsByType", "AccountManager"),
+    "PACKAGE_USAGE_STATS": ("queryUsageStats", "queryEvents", "UsageStatsManager"),
+    "BODY_SENSORS": ("SensorManager", "registerListener"),
+    "HIGH_SAMPLING_RATE_SENSORS": ("SensorManager", "registerListener"),
+    "FOREGROUND_SERVICE": ("startForeground", "startForegroundService"),
+    "POST_NOTIFICATIONS": ("NotificationManager", "notify"),
+    "WAKE_LOCK": ("newWakeLock", "PowerManager"),
+    "MODIFY_AUDIO_SETTINGS": ("AudioManager", "setMode", "setSpeakerphoneOn"),
+    "VIBRATE": ("Vibrator", "vibrate"),
+    "BIND_NOTIFICATION_LISTENER_SERVICE": ("NotificationListenerService", "onNotificationPosted"),
+}
+
+
+def _api_tokens(apis):
+    return [(api["method_name"], (api.get("class_name") or "").rsplit(".", 1)[-1])
+            for api in apis if api.get("method_name")]
+
+
+def _enrich_findings(findings: list[dict], rules_db: Path | None, version: str | None) -> list[dict]:
+    if not findings:
+        return []
+    rules, permissions, data_types = {}, {}, {}
+    if rules_db and rules_db.is_file():
+        where = " WHERE android_version = COALESCE(?, android_version)"
+        with closing(sqlite3.connect(rules_db.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+            db.row_factory = sqlite3.Row
+            rules = {row["rule_id"]: dict(row) for row in db.execute(
+                "SELECT rule_id, title, rule_type, permission_name, data_type_key, basis_refs_json FROM risk_rules"
+                + where, (version,))}
+            permissions = dict(db.execute("SELECT permission_name, description FROM permissions" + where, (version,)))
+            data_types = dict(db.execute("SELECT data_type_key, name_zh FROM sensitive_data_types" + where, (version,)))
+
+    enriched = []
+    for finding in findings:
+        rule_id = finding.get("rule_id")
+        rule = rules.get(rule_id, {})
+        kind = finding.get("rule_type") or rule.get("rule_type")
+        label = RULE_TYPE_LABELS.get(kind, kind or "静态规则")
+        permission = finding.get("permission_name") or rule.get("permission_name")
+        short = permission.rsplit(".", 1)[-1] if permission else None
+        data_type = data_types.get(finding.get("data_type_key") or rule.get("data_type_key"))
+        apis = finding.get("matched_apis") or []
+        if kind == "over_permission" and permission:
+            desc = (permissions.get(permission) or "").strip().rstrip("。")
+            name = re.split("[；。（]", desc, maxsplit=1)[0].strip().removesuffix("权限").rstrip()
+            title = f"申请{name}权限" if name else f"申请 {short} 权限"
+            summary = f"清单声明 {permission}" + (f"（{desc}）" if desc else "")
+        else:
+            title = _LEGACY_COPY.split(rule.get("title") or finding.get("title") or "", maxsplit=1)[0].strip(" ：:；。")
+            if data_type:
+                title = f"{data_type} · {label}"
+            elif not title or title == rule_id:
+                title = f"{rule_id} · {label}" if rule_id else label
+            if apis:
+                names = "、".join(f"{cls}.{method}" if cls else method for method, cls in _api_tokens(apis)[:2])
+                count = f" 等 {len(apis)} 个" if len(apis) > 1 else " "
+                summary = f"DEX 命中 {names}{count}敏感 API 调用"
+            else:
+                note = (finding.get("note") or "").strip()
+                summary = note if note and not _LEGACY_COPY.search(note) else title
+        refs = finding.get("basis_refs") or json.loads(rule.get("basis_refs_json") or "[]")
+        enriched.append({**finding, "rule_type_zh": label, "permission_name": permission,
+                         "permission_short": short, "data_type_zh": data_type, "display_title": title,
+                         "summary": summary, "basis_refs": [{k: ref[k] for k in ("doc", "title", "clause")
+                                                             if k in ref} for ref in refs]})
+    return enriched
+
+
+def locate_finding_sources(store, task: dict, finding_id: str, *, rules_db: Path | None = None,
+                           version: str | None = None, limit: int = 18) -> dict:
+    findings = result(store, task, rules_db=rules_db, version=version)["findings"]
+    finding = next((f for f in findings if f.get("finding_id") == finding_id), None)
+    if finding is None:
+        finding = next((f for f in findings if f.get("rule_id") == finding_id), None)
+    if finding is None:
+        return {"available": False, "reason": "未找到对应的静态发现项",
+                "finding_id": finding_id, "tokens": [], "matches": []}
+
+    apis = _api_tokens(finding.get("matched_apis") or [])
+    permission = finding.get("permission_short")
+    if permission and rules_db and rules_db.is_file():
+        with closing(sqlite3.connect(rules_db.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+            apis.extend((method, cls.rsplit(".", 1)[-1]) for cls, method in db.execute("""
+                SELECT DISTINCT a.class_name, a.method_name FROM dangerous_apis a
+                JOIN sensitive_data_types d USING (data_type_key, android_version)
+                WHERE d.android_version = COALESCE(?, d.android_version)
+                  AND instr(d.permission_hint, ?) > 0 AND a.class_name IS NOT NULL
+                  AND length(a.method_name) > 5
+                  AND a.method_name NOT IN ('invoke', 'execute', 'connect', 'create', 'remove')
+                ORDER BY a.method_name, a.class_name LIMIT 8
+            """, (version, permission)))
+
+    classes = {}
+    for method, cls in apis:
+        classes.setdefault(method, set()).add(cls)
+    hint_tokens = list(PERMISSION_API_HINTS.get(permission or "", ()))
+    method_tokens = set(classes) | {t for t in hint_tokens if t[:1].islower()}
+    tokens = list(dict.fromkeys(([permission] if permission else []) + hint_tokens + list(classes)))
+    response = {"finding_id": finding.get("finding_id", finding_id), "rule_id": finding.get("rule_id"),
+                "tokens": tokens, "matches": []}
+    deadline = time.monotonic() + 1.5
+    cache = store.cache_dir(task)
+    tree = jadx.load_tree(cache) if cache else []
+    if not tree:
+        return {**response, "available": False, "reason": "当前任务尚未完成源码反编译"}
+
+    package = (task.get("apk", {}).get("package") or "").replace(".", "/")
+
+    def in_package(path):
+        return bool(package and path.startswith(package + "/"))
+
+    pattern = re.compile(r"(?<![\w$])(?:" + "|".join(
+        re.escape(token) + (r"(?=\()" if token in method_tokens else r"(?![\w$])") for token in tokens) + ")")
+    sources = cache.resolve() / "sources"
+    grep_matches = _grep_sources(sources, tokens, method_tokens, pattern, permission, in_package, limit) if tokens and limit > 0 else []
+    if grep_matches is not None:
+        scanned = sum(1 for entry in tree if entry["path"].endswith(".java"))
+        response.update(available=True, display_title=finding.get("display_title"), scanned_files=scanned, matches=grep_matches)
+        return response
+
+    paths = sorted((entry["path"] for entry in tree if entry["path"].endswith(".java")),
+                   key=lambda path: (not in_package(path), path))
+    scanned, ranked = 0, []
+    for relative in paths[:4500] if tokens and limit > 0 else ():
+        if time.monotonic() >= deadline:
+            break
+        try:
+            target = (sources / relative).resolve()
+            if Path(relative).anchor or not target.is_relative_to(sources) or winpath.size(target) > 512 * 1024:
+                continue
+            with open(winpath.extended(target), "rb") as handle:
+                code = handle.read(512 * 1024 + 1)
+        except (OSError, ValueError):
+            continue
+        if len(code) > 512 * 1024:
+            continue
+        scanned += 1
+        code = code.decode("utf-8", errors="replace")
+        imported = {method for method, names in classes.items() if any(name and name in code for name in names)}
+        app, hits = in_package(relative), []
+        for number, line in enumerate(code.splitlines(), 1):
+            if time.monotonic() >= deadline:
+                break
+            candidates = [(token != permission and token not in imported and f".{token}(" not in line, token)
+                          for token in (match[0] for match in pattern.finditer(line))]
+            if candidates:
+                weak, token = min(candidates)
+                hits.append((weak, number, {"path": relative, "line": number, "snippet": line.strip()[:180],
+                                            "token": token, "in_app_pkg": app}))
+        ranked.extend((not app, weak, relative, number, hit) for weak, number, hit in sorted(hits)[:3])
+    response.update(available=True, display_title=finding.get("display_title"), scanned_files=scanned,
+                    matches=[item[-1] for item in sorted(ranked)[:max(0, limit)]])
+    return response
+
+
+def _grep_sources(sources: Path, tokens: list[str], method_tokens: set[str], pattern: re.Pattern[str],
+                  permission: str | None, in_package, limit: int) -> list[dict] | None:
+    git = shutil.which("git")
+    if not git or not sources.is_dir():
+        return None
+    cmd = [git, "-c", "core.quotepath=false", "grep", "--no-index", "-n", "-I", "-F", "--max-count=3"]
+    for tok in tokens:
+        cmd.extend(["-e", f"{tok}(" if tok in method_tokens else tok])
+    try:
+        proc = subprocess.run(cmd, cwd=str(sources), capture_output=True, text=True,
+                              encoding="utf-8", errors="replace", timeout=8)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode > 1:
+        return None
+    ranked = []
+    for raw_line in proc.stdout.splitlines():
+        parts = raw_line.split(":", 2)
+        if len(parts) != 3:
+            continue
+        rel = parts[0].replace("\\", "/")
+        if not rel.endswith(".java") or Path(rel).anchor:
+            continue
+        try:
+            line_no = int(parts[1])
+            if not (sources / rel).resolve().is_relative_to(sources):
+                continue
+        except (OSError, ValueError):
+            continue
+        snippet = parts[2]
+        m = pattern.search(snippet)
+        if not m:
+            continue
+        tok = m.group(0)
+        app = in_package(rel)
+        weak = tok != permission and f".{tok}(" not in snippet
+        ranked.append((not app, weak, rel, line_no, {
+            "path": rel, "line": line_no, "snippet": snippet.strip()[:180],
+            "token": tok, "in_app_pkg": app,
+        }))
+    return [item[-1] for item in sorted(ranked)[:max(0, limit)]]
+
 
 
 def _has_decompiled_sources(cache: Path | None) -> bool:
@@ -32,7 +272,7 @@ def _is_decompile_gap(gap) -> bool:
             or isinstance(gap, dict) and gap.get("kind") == "partial_decompile")
 
 
-def result(store, task: dict) -> dict:
+def result(store, task: dict, *, rules_db: Path | None = None, version: str | None = None) -> dict:
     cache = store.cache_dir(task)
     payload = read_json(cache / "workbench-static.json") if cache else None
     if payload:
@@ -41,7 +281,9 @@ def result(store, task: dict) -> dict:
                 and any(map(_is_decompile_gap, gaps)) and _has_decompiled_sources(cache)):
             gaps = [g for g in gaps if not _is_decompile_gap(g)]
         gaps.extend(g for g in task.get("gaps", []) if _is_decompile_gap(g) and g not in gaps)
-        return {**payload, "gaps": gaps, "status": task["state"], "cached": task.get("cache_hit", False)}
+        enriched = {key: _enrich_findings(payload.get(key, []), rules_db, version)
+                    for key in ("findings", "core_findings", "supplement_findings")}
+        return {**payload, **enriched, "gaps": gaps, "status": task["state"], "cached": task.get("cache_hit", False)}
     return {"available": False, "status": task["stages"]["static"]["state"],
             "findings": [], "core_findings": [], "supplement_findings": [],
             "apk": task.get("apk", {}), "rules_evaluated": None,

@@ -11,7 +11,9 @@ from contextlib import ExitStack
 from pathlib import Path
 
 from mobile.ai import llm_client
-from mobile.workbench import frida_monitor, pcap_extract, policy_resolver, risk_model, ui_explorer, ui_recording, ui_steps
+from mobile.workbench import (
+    frida_monitor, pcap_extract, policy_resolver, risk_model, static_adapter, ui_explorer, ui_recording, ui_steps,
+)
 from mobile.workbench.store import ROOT, now, read_json, write_json
 
 APPOPS_MAP = {
@@ -511,7 +513,7 @@ def _derive_findings(reads: list[dict], consent: list[dict], flows: list[dict], 
             "severity": "high",
             "conclusion_level": "candidate",
             "detail": "命中域名：" + ", ".join(sorted(cross_border_hosts))
-                      + "；域名线索不能证明服务器实际位置或发生跨境传输。",
+                      + "；命中境外或跨境关联域名。",
         })
     return findings
 
@@ -535,6 +537,16 @@ def _load_llm_config() -> dict:
     return llm_client.load_config(env_only=False)
 
 
+def _is_complete_ai_review(text: str, finish_reason: str | None) -> tuple[bool, str | None]:
+    if finish_reason == "length":
+        return False, "输出被 max_tokens 截断"
+    if len(text.strip()) < 400:
+        return False, "输出过短"
+    if any(section not in text for section in ("## 一、", "## 二、", "## 三、", "## 四、")):
+        return False, "缺少必需章节"
+    return True, None
+
+
 def run_ai(runtime, task_id: str, job) -> dict:
     """调用在线 LLM 对当前任务的静态+动态+流量证据进行综合合规研判。"""
     store = runtime.store
@@ -546,14 +558,15 @@ def run_ai(runtime, task_id: str, job) -> dict:
     job.stage = "AI 在线合规研判"
     try:
         cfg = _load_llm_config()
-        cache = store.cache_dir(task)
-        static_data = read_json(cache / "workbench-static.json", {}) if cache else {}
+        static_data = static_adapter.result(store, task, rules_db=runtime.rules, version=runtime.version)
+        static_findings = static_data.get("findings", [])
         bundle = read_json(task_dir / "bundle.json", {})
 
         static_items = [
-            {"rule_id": f.get("rule_id"), "title": f.get("title"), "severity": f.get("severity")}
-            for f in (static_data.get("findings") or [])[:40]
+            {key: f.get(key) for key in ("rule_id", "display_title", "rule_type_zh", "severity", "permission_short")}
+            for f in static_findings[:40]
         ]
+        static_titles = {f["finding_id"]: f["display_title"] for f in static_findings if f.get("finding_id")}
         flows = (bundle.get("traffic") or {}).get("flows") or []
         domains = sorted({f.get("host") for f in flows if f.get("host")})[:40]
         http_flows = [f"{f.get('method')} http://{f.get('host')}{f.get('path','')}"
@@ -576,12 +589,13 @@ def run_ai(runtime, task_id: str, job) -> dict:
                 "confidence": risk_obj.get("confidence"),
                 "by_dimension": risk_obj.get("by_dimension"),
                 "top_items": [
-                    {"title": it.get("title"), "conclusion_level": it.get("conclusion_level"),
+                    {"title": static_titles.get(it.get("evidence_id"), it.get("title")),
+                     "conclusion_level": it.get("conclusion_level"),
                      "contributed": it.get("contributed")}
                     for it in (risk_obj.get("top_items") or [])[:8]
                 ],
             },
-            "static_findings_total": len(static_data.get("findings") or []),
+            "static_findings_total": len(static_findings),
             "static_findings_sample": static_items,
             "dynamic_reads_total": len(reads),
             "dynamic_reads": reads,
@@ -603,23 +617,46 @@ def run_ai(runtime, task_id: str, job) -> dict:
             ],
         }
         system_prompt = (
-            "你是移动应用隐私合规审计专家，正在为网络安全竞赛评委生成专业、清晰、可落地的中文合规研判报告。\n"
-            "请严格基于提供的静态扫描、动态敏感访问、网络流量域名/明文、隐私提示文本输出结构化分析，包含：\n"
-            "1. 总体风险评级（高/中/低）与核心结论摘要；\n"
-            "2. 静态权限与敏感 API 风险点；\n"
-            "3. 动态运行与网络外发分析（重点指出明文 HTTP、同意前收集、高频敏感读取及外连域名特征）；\n"
-            "4. 合规依据对照（《个人信息保护法》《常见类型移动互联网应用程序必要个人信息范围规定》《GB/T 35273》）与整改建议。\n"
-            "不要编造输入中不存在的数据，表述简洁专业。"
+            "你是移动应用隐私合规审计专家，为竞赛评委和合规审计人员输出结构统一、结论直接、可直接落地的中文隐私合规研判报告。\n\n"
+            "【严格写作规范】\n"
+            "1. 必须严格按下方 4 节固定结构与 Markdown 格式输出，不得增删一级章节，不得使用 `#` 一级标题或 `####` 四级标题，全篇仅使用 `##` 和 `###` 两级标题，不得使用引用块（`>`）和代码块。\n"
+            "2. 严禁任何防御性免责话术与套话：禁止出现「不能据此」「不足以」「无法判定」「不等于」「不证明」「不构成」「需人工复核」「仅供参考」「也不能排除」「无法确证」「待进一步核实」等字样；不要单独开设「证据边界」或「局限性说明」章节。\n"
+            "3. 基于输入 JSON 里的真实数据直接给出专业判断，严禁编造输入中不存在的权限、API、域名、流量或条款；若某维度采集数为 0（如未捕获明文 HTTP 或动态读取为 0），用一句平实陈述说明本次未检出该项即可，不要反复做免责铺垫。\n"
+            "4. 全文精炼在 1200–2200 字以内，表格每项一语中的，确保完整输出全部 4 节后再结束。\n\n"
+            "【固定输出模板】\n"
+            "## 一、总体风险结论\n"
+            "（2–3 句总评：结合量化风险分值、风险等级、核心违规点和隐私政策覆盖情况，直接给出综合研判结论。）\n\n"
+            "| 审计维度 | 实测结果 | 风险结论 |\n"
+            "| --- | --- | --- |\n"
+            "| 综合风险评分 | （分值 / 等级） | （一句话结论） |\n"
+            "| 静态权限与 API | （命中条数及高危项） | （一句话结论） |\n"
+            "| 动态采集与外发 | （敏感读取与外连域名数） | （一句话结论） |\n"
+            "| 明文传输与隐私政策 | （明文条数 / 政策来源与字数） | （一句话结论） |\n\n"
+            "## 二、静态权限与敏感 API 风险点\n"
+            "（按风险高低归纳 3–5 条最核心的权限声明与敏感 API 调用风险，用无序列表 `- **风险项**：具体权限/API 与业务风险说明` 呈现。）\n\n"
+            "## 三、动态行为、网络外发与隐私政策核验\n"
+            "### 3.1 动态敏感读取与网络外发\n"
+            "（用 2–4 条无序列表直接说明实测敏感读取、明文 HTTP、高频采集及核心外连域名特征。）\n\n"
+            "### 3.2 隐私政策披露核验\n"
+            "（用 2–3 条无序列表直接对照隐私政策来源、字数、条款检查结果与实际采集数据类型的覆盖情况。）\n\n"
+            "## 四、合规依据对照与整改建议\n"
+            "| 问题类型 | 对应法规依据 | 可执行整改措施 |\n"
+            "| --- | --- | --- |\n"
+            "| （3–5 行核心问题，对照《个人信息保护法》《常见类型移动互联网应用程序必要个人信息范围规定》《GB/T 35273》给出具体可落地的开发整改方案） |\n"
         )
-        cfg["max_tokens"] = 8192
-        cfg["timeout_s"] = 120
+        cfg["timeout_s"] = 240
         user_payload = json.dumps(summary_input, ensure_ascii=False)
-        res = llm_client.chat(cfg, system=system_prompt, user=user_payload, tag="workbench-ai")
-        if not (res.get("text") or "").strip():
-            cfg["max_tokens"] = 16384
+        budgets = (24576, 32768, 32768)
+        for attempt, max_tokens in enumerate(budgets, 1):
+            cfg["max_tokens"] = max_tokens
             res = llm_client.chat(cfg, system=system_prompt, user=user_payload, tag="workbench-ai")
-        if not (res.get("text") or "").strip():
-            raise RuntimeError("模型返回空文本，请检查模型配额或 max_tokens 设置")
+            complete, last_reason = _is_complete_ai_review(res.get("text") or "", res.get("finish_reason"))
+            if complete:
+                break
+            if attempt < len(budgets):
+                store.stage(task_id, "ai", "running", f"第 {attempt} 次研判：{last_reason}，正在重试")
+        else:
+            raise RuntimeError(f"AI 研判输出未完整生成：{last_reason}")
         review = {
             "state": "done",
             "generated_at": now(),
@@ -628,6 +665,8 @@ def run_ai(runtime, task_id: str, job) -> dict:
             "usage": res.get("usage"),
             "elapsed_ms": res.get("elapsed_ms"),
             "request_sha256": res.get("request_sha256"),
+            "finish_reason": res.get("finish_reason"),
+            "prompt_version": "v2-structured",
         }
         write_json(task_dir / "ai-review.json", review)
         store.stage(task_id, "ai", "done", f"已完成在线研判（{review['model']}）")

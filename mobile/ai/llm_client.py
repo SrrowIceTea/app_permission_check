@@ -83,7 +83,7 @@ def redact(cfg: dict) -> dict:
 
 
 def chat(cfg: dict, *, system: str, user: str, tag: str) -> dict:
-    """一次对话补全。返回 {text, request_sha256, response_raw, elapsed_ms, http_status}。"""
+    """一次对话补全。返回 {text, request_sha256, response_raw, elapsed_ms, http_status, finish_reason}。"""
     url = cfg["base_url"].rstrip("/") + "/chat/completions"
     payload = {
         "model": cfg["model"],
@@ -115,12 +115,14 @@ def chat(cfg: dict, *, system: str, user: str, tag: str) -> dict:
                 raise LLMError(f"响应不是 JSON（{e}）: {raw[:300]}")
             if "choices" not in data:
                 raise LLMError(f"响应里没有 choices: {json.dumps(data, ensure_ascii=False)[:300]}")
-            text = (data["choices"][0].get("message") or {}).get("content") or ""
+            choice = data["choices"][0]
+            finish_reason = choice.get("finish_reason")
+            text = (choice.get("message") or {}).get("content") or ""
             usage = data.get("usage") or {}
             return {"tag": tag, "text": text, "request_sha256": req_sha,
                     "response_raw": raw, "elapsed_ms": elapsed, "http_status": status,
                     "usage": usage, "model": data.get("model") or cfg["model"],
-                    "attempt": attempt, "error": None}
+                    "finish_reason": finish_reason, "attempt": attempt, "error": None}
         except urllib.error.HTTPError as e:
             detail = ""
             try:

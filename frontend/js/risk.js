@@ -68,7 +68,7 @@ function renderRlWeightsPanel(rl){
  return h('div',{class:'section-gap'},
   panel(
    '强化学习 · 五因子权重校准',
-   '保持五因子公式完全可解释，基于奖惩信号将各因子权重约束在 [0.75, 1.35] 区间动态校准',
+   null,
    h('div',{class:'panel-body'},
     h('div',{class:'rl-meta-bar'},metaBits),
     h('div',{class:'rl-weight-list'},rows))));
@@ -76,7 +76,7 @@ function renderRlWeightsPanel(rl){
 
 export async function renderRisk(){
  const task=selectedTask();
- const root=h('div',{},header('RISK QUANTIFICATION','风险量化','综合静态候选、动态敏感读取、外发流量与隐私政策覆盖情况，通过五因子可解释模型计算风险分值，并与证据置信度独立呈现。'));
+ const root=h('div',{},header('RISK QUANTIFICATION','风险量化',null));
  if(!task){
   root.append(panel('风险量化评估',null,empty('还没有可评估样本','上传 APK 后将自动汇总动静态证据并计算五因子量化风险。','shield')));
   return root;
@@ -135,7 +135,7 @@ export async function renderRisk(){
 
  root.append(panel(
   '五因子可解释隐私风险量化评估',
-  '静态候选 + 动态敏感读取 + 外发流量 + 读后外发时序关联 · 置信度不与风险分相乘',
+  null,
   h('div',{class:'panel-body'},h('div',{class:'risk-grid'},leftCol,rightCol))));
 
  const rlPanel=renderRlWeightsPanel(risk.rl_calibration);
@@ -148,7 +148,7 @@ export async function renderRisk(){
    h('td',{class:'mono'},`${row.finding_count??0} 条`),
    h('td',{class:'mono'},`${row.contributed??0} 分`)));
   root.append(h('div',{class:'section-gap'},
-   panel('按敏感数据类别贡献分布','展示各类敏感信息经重复衰减后的实际风险贡献',table(['敏感数据类别','最高结论等级','命中次数','衰减后贡献分'],tRows,x=>x))));
+   panel('按敏感数据类别贡献分布',null,table(['敏感数据类别','最高结论等级','命中次数','衰减后贡献分'],tRows,x=>x))));
  }
 
  if(topItems.length){
@@ -163,7 +163,7 @@ export async function renderRisk(){
     h('td',{class:'mono'},String(it.contributed??0)));
   });
   root.append(h('div',{class:'section-gap'},
-   panel(`高贡献证据推导明细（Top ${topItems.length}）`,'每一条得分均保留完整五因子乘数与重复衰减推导，可逐项审计复核',table(['证据项 / 数据类别','结论上限','五因子 × 衰减推导','贡献分'],iRows,x=>x))));
+   panel(`高贡献证据推导明细（Top ${topItems.length}）`,null,table(['证据项 / 数据类别','结论上限','五因子 × 衰减推导','贡献分'],iRows,x=>x))));
  }
 
  return root;

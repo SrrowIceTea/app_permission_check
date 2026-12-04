@@ -1,7 +1,7 @@
 import {state} from './state.js';
 import {h,icon,header,empty,panel} from './ui.js';
 export function renderReports(){
- const root=h('div',{},header('REPORT LIBRARY','报告中心','自动生成的中文 PDF 审计报告汇总，支持在线预览与下载。'));
+ const root=h('div',{},header('REPORT LIBRARY','报告中心',null));
  const reports=state.reports;
  if(!reports.length){
   root.append(panel('报告库',null,empty('还没有已生成的报告','上传 APK 完成全链路检测后，PDF 审计报告会自动生成并展示在这里。','report')));

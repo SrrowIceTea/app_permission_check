@@ -26,7 +26,7 @@ function capabilities(){
 function jobCard(){
  const job=state.job;if(!job)return null;
  const pct=Number.isFinite(job.percent)?Math.max(0,Math.min(100,job.percent)):0;
- return panel(['queued','running'].includes(job.state)?'正在自动执行全链路检测':'最近任务状态','静态扫描 → 模拟器动态抓包 → AI 研判 → PDF 报告',h('div',{class:'progress-card'},h('div',{class:'progress-heading'},h('b',{},job.stage||'等待处理'),badge(job.state)),h('div',{class:'progress-track'},h('div',{class:'progress-bar',style:`width:${pct}%`})),h('div',{class:'progress-meta'},h('span',{},job.error||'后台自动运行中，完成后自动更新'),h('span',{},`${pct}%`))),['queued','running'].includes(job.state)?button('取消',()=>window.dispatchEvent(new Event('lab:cancel')),'danger'):null);
+ return panel(['queued','running'].includes(job.state)?'正在自动执行全链路检测':'最近任务状态',null,h('div',{class:'progress-card'},h('div',{class:'progress-heading'},h('b',{},job.stage||'等待处理'),badge(job.state)),h('div',{class:'progress-track'},h('div',{class:'progress-bar',style:`width:${pct}%`})),h('div',{class:'progress-meta'},h('span',{},job.error||'后台自动运行中，完成后自动更新'),h('span',{},`${pct}%`))),['queued','running'].includes(job.state)?button('取消',()=>window.dispatchEvent(new Event('lab:cancel')),'danger'):null);
 }
 function stagePills(task){
  const list=[['static','静态'],['dynamic','动态'],['ai','AI']];
@@ -65,10 +65,10 @@ export function renderTasks(){
    h('div',{class:'summary-item'},h('label',{},'静态完成'),h('strong',{},completed),h('small',{},'权限与 DEX 敏感 API')),
    h('div',{class:'summary-item'},h('label',{},'动态完成'),h('strong',{},dynDone),h('small',{},'主动交互与流量抓包')),
    h('div',{class:'summary-item'},h('label',{},'PDF 报告'),h('strong',{},state.reports.length),h('small',{},'可在线预览与下载')));
- const recent=panel('最近任务',tasks.length?`共 ${tasks.length} 个检测任务 · 拖入新 APK 自动开始`:'直接将 APK 拖入窗口任意位置即可开始',tbl||empty('工作空间已就绪','直接将 APK 拖入窗口任意位置，或点击右上角「上传 APK 检测」。','upload',button('选择 APK 文件',chooseApk,'primary','upload')));
+ const recent=panel('最近任务',tasks.length?`共 ${tasks.length} 个任务`:null,tbl||empty('工作空间已就绪','直接将 APK 拖入窗口任意位置，或点击右上角「上传 APK 检测」。','upload',button('选择 APK 文件',chooseApk,'primary','upload')));
  const body=h('div',{},
   capabilities(),
-  header('AUDIT OVERVIEW','任务总览','直接将 APK 拖入窗口任意位置，或点击右上角按钮上传，自动完成全链路检测。',[
+  header('AUDIT OVERVIEW','任务总览',null,[
    button('上传 APK 检测',chooseApk,'primary','upload')]),
   h('div',{class:'tasks-layout overview-layout'},
    h('div',{class:'overview-main'},summary,jobCard(),recent),

@@ -132,7 +132,7 @@ function frameEvidence(frames){
 
 export async function renderEvidence(){
  const task=selectedTask();
- const root=h('div',{},header('DYNAMIC EVIDENCE','动态证据','展示模拟器自动运行期间捕获的敏感 API 读取、AI 主动交互故事板、网络流量与现场截图。'));
+ const root=h('div',{},header('DYNAMIC EVIDENCE','动态证据',null));
  if(!task){root.append(panel('会话证据',null,empty('还没有动态证据','上传 APK 后将自动在模拟器中运行并采集动态证据。','pulse')));return root;}
  const data=await get(`/api/tasks/${task.id}/evidence`);
  const frames=safeList(data.ui_frames);
@@ -169,7 +169,7 @@ export async function renderEvidence(){
   if(files.length){
    artBody.append(h('div',{class:'heading-actions'},files.map(n=>h('a',{class:'button secondary',href:`/api/tasks/${task.id}/artifact/${encodeURIComponent(n)}`,download:n},icon('link'),`下载 ${FILE_LABELS[n]||n}`))));
   }
-  root.append(h('div',{class:'section-gap'},panel('采集现场证据','点击截图放大预览，支持下载原始 PCAP、轨迹与系统日志',artBody)));
+  root.append(h('div',{class:'section-gap'},panel('采集现场证据',null,artBody)));
  }
  const content=h('div',{class:'tab-content'});let selected=flows.length&&!reads.length?'flows':'reads';
  const choices=[['reads',`敏感读取 (${reads.length})`],['consent',`交互时序 (${consent.length})`],['flows',`网络流量 (${flows.length})`],['health','采集状态']];

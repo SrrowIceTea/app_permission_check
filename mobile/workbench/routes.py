@@ -105,7 +105,12 @@ def get(handler) -> None:
             return handler.json(public_task(task))
         action = parts[3]
         if action == "static":
-            return handler.json(static_adapter.result(runtime.store, task))
+            return handler.json(static_adapter.result(
+                runtime.store, task, rules_db=runtime.rules, version=runtime.version))
+        if action == "finding-sources":
+            finding_id = (query.get("finding_id") or query.get("rule_id") or [""])[0]
+            return handler.json(static_adapter.locate_finding_sources(
+                runtime.store, task, finding_id, rules_db=runtime.rules, version=runtime.version))
         if action == "evidence":
             result = evidence_adapter.result(
                 runtime.store, task, rules_db=runtime.rules, version=runtime.version

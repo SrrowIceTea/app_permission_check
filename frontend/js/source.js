@@ -54,16 +54,34 @@ function tokenizeJava(src) {
  return out;
 }
 
-function renderHighlighted(text) {
- const lines = String(text || '').replace(/\r\n/g, '\n').split('\n');
+function renderHighlighted(text, highlightLine = 0) {
+ const normalized = String(text || '').replace(/\r\n/g, '\n');
+ const lines = normalized.split('\n');
  const gutter = h('div', {class: 'code-gutter', 'aria-hidden': 'true'},
-  lines.map((_, idx) => h('span', {}, String(idx + 1))));
+  lines.map((_, idx) => {
+   const n = idx + 1;
+   return h('span', {class: n === highlightLine ? 'code-line-hit' : '', 'data-line': String(n)}, String(n));
+  }));
  const code = h('code', {class: 'code-content'});
  const frag = document.createDocumentFragment();
- for (const [tok, cls] of tokenizeJava(lines.join('\n'))) {
-  if (!cls) frag.append(document.createTextNode(tok));
-  else frag.append(h('span', {class: cls}, tok));
+ let lineNo = 1;
+ let lineEl = h('div', {class: `code-line${lineNo === highlightLine ? ' code-line-hit' : ''}`, 'data-line': String(lineNo)});
+ const nextLine = () => {
+  frag.append(lineEl);
+  lineNo++;
+  lineEl = h('div', {class: `code-line${lineNo === highlightLine ? ' code-line-hit' : ''}`, 'data-line': String(lineNo)});
+ };
+ for (const [tok, cls] of tokenizeJava(normalized)) {
+  const parts = tok.split('\n');
+  for (let i = 0; i < parts.length; i++) {
+   if (i > 0) nextLine();
+   const part = parts[i];
+   if (!part) continue;
+   if (!cls) lineEl.append(document.createTextNode(part));
+   else lineEl.append(h('span', {class: cls}, part));
+  }
  }
+ frag.append(lineEl);
  code.append(frag);
  return { el: h('div', {class: 'code-scroller', tabIndex: 0}, gutter, h('pre', {class: 'code-pre'}, code)), lineCount: lines.length };
 }
@@ -116,10 +134,122 @@ function buildTree(files, pkgPrefix) {
 
 function fmtSize(n) { return n >= 1024 ? `${(n / 1024).toFixed(1)} KB` : `${n} B`; }
 
+export function openSourceModal(task, matches, initialIndex = 0, options = {}) {
+ const list = safeList(matches);
+ if (!list.length) return;
+ let idx = Math.max(0, Math.min(initialIndex, list.length - 1));
+ let loadSeq = 0;
+ let currentText = '';
+
+ const titleEl = h('strong', {class: 'source-modal-name'}, options.findingTitle || '反编译源码定位');
+ const ruleEl = options.ruleId ? h('span', {class: 'rule-chip'}, options.ruleId) : null;
+ const countEl = list.length > 1 ? h('span', {class: 'source-modal-count'}, '') : null;
+ const prevBtn = list.length > 1 ? button('上一处', () => show(idx - 1), 'ghost') : null;
+ const nextBtn = list.length > 1 ? button('下一处', () => show(idx + 1), 'ghost') : null;
+ const copyBtn = button('复制源码', async () => {
+  if (!currentText) return;
+  try { await navigator.clipboard.writeText(currentText); toast('源码已复制到剪贴板'); }
+  catch { toast('复制失败，请手动选中复制', true); }
+ }, 'ghost');
+ const treeBtn = typeof options.onOpenInTree === 'function'
+  ? button('在源码树打开', () => {
+     const hit = list[idx];
+     close();
+     void options.onOpenInTree(hit.path, hit.line);
+    }, 'ghost')
+  : null;
+ const closeBtn = button('关闭', () => close(), 'ghost');
+
+ const subEl = h('div', {class: 'source-modal-sub'});
+ const bodyEl = h('div', {class: 'source-modal-body'});
+
+ const dialog = h('div', {
+  class: 'source-modal',
+  role: 'dialog',
+  'aria-modal': 'true',
+  'aria-label': options.findingTitle || '反编译源码查看',
+ },
+  h('div', {class: 'source-modal-head'},
+   h('div', {class: 'source-modal-title'}, titleEl, ruleEl, countEl),
+   h('div', {class: 'source-modal-actions'}, prevBtn, nextBtn, copyBtn, treeBtn, closeBtn)),
+  subEl,
+  bodyEl);
+
+ const backdrop = h('div', {
+  class: 'source-modal-backdrop',
+  onclick: e => { if (e.target === backdrop) close(); }
+ }, dialog);
+
+ function onKey(e) {
+  if (e.key === 'Escape') { close(); return; }
+  if (list.length > 1 && !['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName || '')) {
+   if (e.key === 'ArrowLeft' && idx > 0) show(idx - 1);
+   else if (e.key === 'ArrowRight' && idx < list.length - 1) show(idx + 1);
+  }
+ }
+ function close() {
+  loadSeq++;
+  backdrop.remove();
+  document.removeEventListener('keydown', onKey);
+ }
+
+ async function show(nextIdx) {
+  idx = Math.max(0, Math.min(nextIdx, list.length - 1));
+  const hit = list[idx];
+  const seq = ++loadSeq;
+  if (countEl) countEl.textContent = `${idx + 1} / ${list.length}`;
+  if (prevBtn) prevBtn.disabled = idx === 0;
+  if (nextBtn) nextBtn.disabled = idx === list.length - 1;
+  currentText = '';
+  const metaSpan = h('span', {class: 'code-meta'}, '读取中…');
+  subEl.replaceChildren(
+   ...(hit.in_app_pkg ? [h('span', {class: 'source-hit-tag'}, '主包')] : []),
+   h('span', {class: 'source-modal-path mono', title: hit.path}, hit.path),
+   h('span', {class: 'source-line-pill'}, `第 ${hit.line} 行`),
+   ...(hit.token ? [h('span', {class: 'rule-chip'}, `命中：${hit.token}`)] : []),
+   metaSpan);
+  bodyEl.replaceChildren(h('div', {class: 'loading'}, '加载反编译源码…'));
+  try {
+   const val = await get(`/api/tasks/${task.id}/source?path=${encodeURIComponent(hit.path)}`);
+   if (seq !== loadSeq) return;
+   currentText = val.text || '';
+   const rendered = renderHighlighted(currentText, hit.line);
+   metaSpan.textContent = `${rendered.lineCount} 行 · ${fmtSize(val.size || 0)}${val.truncated ? ' · 已截断' : ''}`;
+   bodyEl.replaceChildren(rendered.el);
+   if (hit.line > 0) {
+    const hitEl = rendered.el.querySelector(`.code-line[data-line="${hit.line}"]`);
+    if (hitEl) {
+     requestAnimationFrame(() => {
+      rendered.el.scrollTop = Math.max(0, hitEl.offsetTop - rendered.el.clientHeight / 2 + 20);
+     });
+    }
+   }
+  } catch (err) {
+   if (seq !== loadSeq) return;
+   metaSpan.textContent = '读取失败';
+   bodyEl.replaceChildren(empty('读取源码失败', err.message, 'code'));
+  }
+ }
+
+ document.addEventListener('keydown', onKey);
+ document.body.append(backdrop);
+ void show(idx);
+}
+
 export async function renderSource(task) {
  const container = h('div');
+ const panelEl = panel('源码查看', null, container);
+ panelEl.fileCount = 0;
  let st = task.stages?.decompile?.state || 'not_requested';
  let pollTimer = null;
+ let openAtImpl = null;
+ panelEl.openAt = async (path, line = 0) => {
+  if (!openAtImpl) {
+   toast('源码树尚未就绪，请先完成反编译', true);
+   return;
+  }
+  await openAtImpl(path, line);
+ };
  container.replaceChildren(h('div', {class: 'loading'}, '读取源码目录树…'));
  async function triggerDecompile() {
   try {
@@ -137,6 +267,7 @@ export async function renderSource(task) {
    const data = await get(`/api/tasks/${task.id}/tree`);
    if (data.decompile_state) st = data.decompile_state;
    const allFiles = safeList(data.files);
+   panelEl.fileCount = allFiles.length;
    if (!allFiles.length) {
     if (['queued', 'running'].includes(st)) {
      container.replaceChildren(empty(
@@ -165,7 +296,7 @@ export async function renderSource(task) {
    const codeBody = h('div', {class: 'code-body'}, empty('选择源码文件', '支持展开/折叠包目录与关键词过滤，点击任意 .java 文件查看高亮源码。', 'code'));
    const countLabel = h('small', {}, `${allFiles.length} 个源码文件${['queued', 'running'].includes(st) ? '（后台补充反编译中…）' : ''}`);
 
-  async function openFile(file) {
+  async function openFile(file, targetLine = 0) {
    const seq = ++openSeq;
    selectedPath = file.path;
    drawTree();
@@ -174,7 +305,7 @@ export async function renderSource(task) {
     const val = await get(`/api/tasks/${task.id}/source?path=${encodeURIComponent(file.path)}`);
     if (seq !== openSeq) return;
     currentText = val.text || '';
-    const rendered = renderHighlighted(currentText);
+    const rendered = renderHighlighted(currentText, targetLine);
     const copyBtn = button('复制源码', async () => {
      try { await navigator.clipboard.writeText(currentText); toast('源码已复制到剪贴板'); }
      catch { toast('复制失败，请手动选中复制', true); }
@@ -185,6 +316,14 @@ export async function renderSource(task) {
       h('span', {class: 'code-meta'}, `${rendered.lineCount} 行 · ${fmtSize(val.size || 0)}${val.truncated ? ' · 已截断' : ''}`),
       copyBtn));
     codeBody.replaceChildren(rendered.el);
+    if (targetLine > 0) {
+     const hitEl = rendered.el.querySelector(`.code-line[data-line="${targetLine}"]`);
+     if (hitEl) {
+      requestAnimationFrame(() => {
+       rendered.el.scrollTop = Math.max(0, hitEl.offsetTop - rendered.el.clientHeight / 2 + 20);
+      });
+     }
+    }
    } catch (err) {
     if (seq !== openSeq) return;
     codeBody.replaceChildren(empty('读取源码失败', err.message, 'code'));
@@ -243,13 +382,30 @@ export async function renderSource(task) {
    void openFile(firstFile);
   }
 
+  const searchInput = h('input', {
+   type: 'search', placeholder: '搜索类名、包名或文件路径…', 'aria-label': '过滤源码路径',
+   oninput: e => { filter = e.target.value; drawTree(); }
+  });
   const toolbar = h('div', {class: 'toolbar'},
-   h('label', {class: 'search-input'}, icon('search'), h('input', {
-    type: 'search', placeholder: '搜索类名、包名或文件路径…', 'aria-label': '过滤源码路径',
-    oninput: e => { filter = e.target.value; drawTree(); }
-   })),
+   h('label', {class: 'search-input'}, icon('search'), searchInput),
    countLabel,
    button('全部折叠', () => { expanded.clear(); drawTree(); }, 'ghost'));
+
+  openAtImpl = async (path, line = 0) => {
+   const target = allFiles.find(f => f.path === path);
+   if (!target) {
+    toast(`未在源码树中找到 ${path}`, true);
+    return;
+   }
+   if (filter) {
+    filter = '';
+    searchInput.value = '';
+   }
+   const segs = target.path.split('/');
+   for (let i = 1; i < segs.length; i++) expanded.add(segs.slice(0, i).join('/'));
+   panelEl.scrollIntoView({behavior: 'smooth', block: 'start'});
+   await openFile(target, line);
+  };
 
   container.replaceChildren(toolbar, h('div', {class: 'ide-layout'}, treePane, h('div', {class: 'ide-editor'}, codeHead, codeBody)));
   if (['queued', 'running'].includes(st)) {
@@ -260,5 +416,5 @@ export async function renderSource(task) {
   }
  }
  await loadTree();
- return panel('源码查看', '可折叠包目录树 · Java 语法高亮与行号视图', container);
+ return panelEl;
 }

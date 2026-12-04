@@ -201,7 +201,7 @@ export async function renderUiReplays() {
   const {runs} = await get('/api/ui-replays');
   const signature = JSON.stringify(runs);
   if (renderedCatalog?.signature === signature) return renderedCatalog.root;
-  const root = h('div', {}, header('', '历史 UI 回放', '查看关键步骤截图、触发场景和 AI 选择的控件。'));
+  const root = h('div', {}, header('', '历史 UI 回放', null));
   renderedCatalog = {signature, root};
   if (!runs.length) {
     mountedPlayer?.node.querySelector('video')?.pause();

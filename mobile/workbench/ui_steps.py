@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 
 from mobile.workbench.store import read_json, write_json
 
-STEP_FILE = re.compile(r"step_\d{2}\.png")
+STEP_FILE = re.compile(r"(?:step_\d{2}|launch|notice|explore)\.png")
 SCENES = {
     "permission": "系统权限", "consent": "隐私弹窗", "checkbox": "协议勾选",
     "dismiss": "关闭弹窗", "explore": "控件点击", "tap": "控件点击",
@@ -81,9 +81,17 @@ def recorded_steps(session, timeline=(), *, since=None):
             if STEP_FILE.fullmatch(path.name) and path.name not in known:
                 rows.append(_normalize({"screenshot": path.name}, int(path.stem[-2:])))
     rows.sort(key=lambda row: (row["ts"] is None, row["ts"] or row["step"]))
-    for row in rows:
+    for idx, row in enumerate(rows):
         if row["file"] and not (session / row["file"]).is_file():
             row["file"] = None
+        if since is None and row["file"] is None:
+            if row.get("action") in ("consent", "checkbox", "dismiss") and (session / "notice.png").is_file():
+                row["file"] = "notice.png"
+            elif idx == 0 and (session / "launch.png").is_file():
+                row["file"] = "launch.png"
+            else:
+                row["file"] = next((name for name in ("explore.png", "notice.png", "launch.png")
+                                    if (session / name).is_file()), None)
     return rows
 
 

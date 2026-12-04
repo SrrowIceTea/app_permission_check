@@ -15,6 +15,7 @@
 """
 from __future__ import annotations
 
+import json
 import re
 import unicodedata
 
@@ -46,6 +47,10 @@ _NAMED = {"nbsp": " ", "amp": "&", "lt": "<", "gt": ">", "quot": '"', "apos": "'
           "ndash": "–", "hellip": "…", "middot": "·"}
 
 MIN_USEFUL_CHARS = 200
+_MEDIA_TYPES = ("image/", "audio/", "video/", "font/", "application/octet-stream",
+                "application/pdf", "application/zip")
+_MEDIA_MAGIC = (b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff", b"GIF87a", b"GIF89a",
+                b"RIFF", b"PK\x03\x04", b"%PDF-")
 
 
 def _unescape(text: str) -> str:
@@ -94,6 +99,12 @@ def cjk_ratio(text: str) -> float:
 
 def extract(raw: bytes, *, content_type: str = "", source: str = "") -> dict:
     """字节 → {text, title, status, ...}。status 说明这次抽取到底发生了什么。"""
+    mime = (content_type or "").lower()
+    empty = {"text": "", "title": None, "source": source, "chars": 0,
+             "cjk_ratio": 0.0, "raw_bytes": len(raw)}
+    if any(kind in mime for kind in _MEDIA_TYPES) or raw.startswith(_MEDIA_MAGIC) or raw[:2048].count(0) > 8:
+        return {**empty, "status": "decode_failed", "decode_error": "binary_or_media_payload"}
+
     try:
         structured = document_html(raw, content_type)
     except (ValueError, KeyError, TypeError, UnicodeDecodeError) as exc:
@@ -104,20 +115,28 @@ def extract(raw: bytes, *, content_type: str = "", source: str = "") -> dict:
         value, format_path = structured
         result = extract(value.encode("utf-8"), content_type="text/html", source=source)
         return {**result, "path": format_path, "raw_bytes": len(raw)}
+    if "json" in mime:
+        return {**empty, "status": "non_policy_json"}
+
     text_raw = None
     decode_error = None
-    for enc in ("utf-8", "utf-8-sig", "gb18030", "big5", "latin-1"):
+    for enc in ("utf-8-sig", "gb18030", "big5", "latin-1"):
         try:
             text_raw = raw.decode(enc)
             break
         except UnicodeDecodeError as e:
             decode_error = str(e)
     if text_raw is None:
-        return {"text": "", "title": None, "status": "decode_failed",
-                "decode_error": decode_error, "source": source,
-                "chars": 0, "cjk_ratio": 0.0}
+        return {**empty, "status": "decode_failed", "decode_error": decode_error}
 
-    is_html = ("html" in (content_type or "").lower()
+    if text_raw.lstrip().startswith(("{", "[")):
+        try:
+            if isinstance(json.loads(text_raw), (dict, list)):
+                return {**empty, "status": "non_policy_json"}
+        except (ValueError, RecursionError):
+            pass
+
+    is_html = ("html" in mime
                or re.search(r"<\s*(?:html|body|div|p)\b", text_raw[:4000], re.IGNORECASE) is not None)
     if is_html:
         text, title = html_to_text(text_raw)
